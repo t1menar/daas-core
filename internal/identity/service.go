@@ -30,10 +30,26 @@ type TokenRow struct {
 	Changed    bool
 }
 
+// TokenWrite задаёт колонки токена. Оба указателя nil стирают токен.
+type TokenWrite struct {
+	Ciphertext *string
+	Version    *int
+}
+
+// TenantPatch это поля PATCH. Nil значит, что ключа в JSON не было.
+type TenantPatch struct {
+	Name        *string
+	DeployToken *string
+	ClearToken  bool
+}
+
 // Store читает и пишет тенанта. Сценарий ротации сюда не входит.
 type Store interface {
 	Insert(ctx context.Context, id uuid.UUID, name string, ciphertext *string, version *int) (Tenant, error)
 	Get(ctx context.Context, id uuid.UUID) (Tenant, error)
+	List(ctx context.Context) ([]Tenant, error)
+	Update(ctx context.Context, id uuid.UUID, name *string, write *TokenWrite) (Tenant, error)
+	Delete(ctx context.Context, id uuid.UUID, traceID string) error
 	WithToken(ctx context.Context, id uuid.UUID, fn func(*TokenRow) error) error
 }
 
@@ -47,7 +63,10 @@ type Cipher interface {
 // UseCase это операции тенанта, которые вызывает HTTP.
 type UseCase interface {
 	CreateTenant(ctx context.Context, name, token string) (Tenant, error)
+	ListTenants(ctx context.Context) ([]Tenant, error)
 	GetTenant(ctx context.Context, id uuid.UUID) (Tenant, error)
+	PatchTenant(ctx context.Context, id uuid.UUID, patch TenantPatch) (Tenant, error)
+	DeleteTenant(ctx context.Context, id uuid.UUID) error
 	GitCredential(ctx context.Context, id uuid.UUID) (*string, error)
 }
 
@@ -93,6 +112,18 @@ func (s *Service) CreateTenant(ctx context.Context, name, token string) (Tenant,
 	return tenant, nil
 }
 
+// ListTenants возвращает живых тенантов по имени, затем по id. Секрета в элементах нет.
+func (s *Service) ListTenants(ctx context.Context) ([]Tenant, error) {
+	items, err := s.store.List(ctx)
+	if err != nil {
+		return nil, httpx.NewError("INTERNAL", "", nil)
+	}
+	if items == nil {
+		items = []Tenant{}
+	}
+	return items, nil
+}
+
 // GetTenant возвращает тенанта без секрета.
 func (s *Service) GetTenant(ctx context.Context, id uuid.UUID) (Tenant, error) {
 	tenant, err := s.store.Get(ctx, id)
@@ -103,6 +134,76 @@ func (s *Service) GetTenant(ctx context.Context, id uuid.UUID) (Tenant, error) {
 		return Tenant{}, httpx.NewError("INTERNAL", "", nil)
 	}
 	return tenant, nil
+}
+
+// PatchTenant меняет только переданные поля. Пустой токен не стирает секрет: для этого ClearToken.
+func (s *Service) PatchTenant(ctx context.Context, id uuid.UUID, patch TenantPatch) (Tenant, error) {
+	name, err := patchName(patch.Name)
+	if err != nil {
+		return Tenant{}, err
+	}
+	write, err := s.patchToken(id, patch)
+	if err != nil {
+		return Tenant{}, err
+	}
+	tenant, err := s.store.Update(ctx, id, name, write)
+	if errors.Is(err, ErrNotFound) {
+		return Tenant{}, httpx.NewError("TENANT_NOT_FOUND", "Тенант не найден", nil)
+	}
+	if errors.Is(err, ErrConflict) {
+		return Tenant{}, httpx.NewError("CONFLICT", "Имя уже занято", nil)
+	}
+	if err != nil {
+		return Tenant{}, httpx.NewError("INTERNAL", "", nil)
+	}
+	return tenant, nil
+}
+
+// DeleteTenant помечает тенант удалённым и тем же правилом снимает его сервисы.
+func (s *Service) DeleteTenant(ctx context.Context, id uuid.UUID) error {
+	err := s.store.Delete(ctx, id, httpx.TraceID(ctx))
+	if errors.Is(err, ErrNotFound) {
+		return httpx.NewError("TENANT_NOT_FOUND", "Тенант не найден", nil)
+	}
+	if err != nil {
+		return httpx.NewError("INTERNAL", "", nil)
+	}
+	return nil
+}
+
+func patchName(name *string) (*string, error) {
+	if name == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*name)
+	if trimmed == "" {
+		return nil, httpx.NewError("VALIDATION_ERROR", "Поле name обязательно", map[string]any{"field": "name"})
+	}
+	if utf8.RuneCountInString(trimmed) > maxTenantName {
+		return nil, httpx.NewError("VALIDATION_ERROR", "Поле name заполнено неверно", map[string]any{"field": "name"})
+	}
+	return &trimmed, nil
+}
+
+func (s *Service) patchToken(id uuid.UUID, patch TenantPatch) (*TokenWrite, error) {
+	token := ""
+	if patch.DeployToken != nil {
+		token = strings.TrimSpace(*patch.DeployToken)
+	}
+	if patch.ClearToken && token != "" {
+		return nil, httpx.NewError("VALIDATION_ERROR", "Нельзя одновременно записать и стереть токен", nil)
+	}
+	if patch.ClearToken {
+		return &TokenWrite{}, nil
+	}
+	if token == "" {
+		return nil, nil
+	}
+	enc, ver, err := s.cipher.Encrypt(id, token)
+	if err != nil {
+		return nil, httpx.NewError("INTERNAL", "", nil)
+	}
+	return &TokenWrite{Ciphertext: &enc, Version: &ver}, nil
 }
 
 // GitCredential расшифровывает токен. Успех предыдущим ключом переписывает ciphertext текущим.

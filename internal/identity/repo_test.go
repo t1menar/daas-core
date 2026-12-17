@@ -20,6 +20,10 @@ func TestRepoRejectsUnpairedToken(t *testing.T) {
 	if strings.Contains(err.Error(), "super-secret-password") || strings.Contains(err.Error(), ciphertext) {
 		t.Fatalf("секрет в ошибке %v", err)
 	}
+	_, err = repo.Update(context.Background(), uuid.New(), nil, &identity.TokenWrite{Ciphertext: &ciphertext})
+	if err == nil || strings.Contains(err.Error(), ciphertext) {
+		t.Fatalf("пара update %v", err)
+	}
 }
 
 func TestRepoConnectHidesPassword(t *testing.T) {
@@ -29,6 +33,12 @@ func TestRepoConnectHidesPassword(t *testing.T) {
 	_, err := repo.Insert(ctx, uuid.New(), "shop", nil, nil)
 	assertHidden(t, err, password)
 	_, err = repo.Get(ctx, uuid.New())
+	assertHidden(t, err, password)
+	_, err = repo.List(ctx)
+	assertHidden(t, err, password)
+	_, err = repo.Update(ctx, uuid.New(), nil, nil)
+	assertHidden(t, err, password)
+	err = repo.Delete(ctx, uuid.New(), "")
 	assertHidden(t, err, password)
 	err = repo.WithToken(ctx, uuid.New(), func(*identity.TokenRow) error { return nil })
 	assertHidden(t, err, password)

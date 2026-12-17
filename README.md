@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. `POST /api/v1/tenants` создаёт тенанта и шифрует необязательный deploy-токен. `GET /api/v1/tenants/{tenantId}` отдаёт тенанта без секрета. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
 
 ## Слои
 
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` создаёт и читает тенанта и отдаёт git-credential. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -147,7 +147,19 @@ go run ./cmd/core
 - `Encrypt` пишет `deploy_token_key_version=1`. AAD - 16 байт UUID тенанта, поэтому ciphertext нельзя перенести в строку другого тенанта.
 - Пустой токен после обрезки пробелов оставляет обе колонки пустыми.
 
-Публичные `POST /api/v1/tenants` и `GET /api/v1/tenants/{tenantId}` возвращают `id`, `name` и `deploy_token_set`. Токена, ключа и ciphertext в этих ответах нет.
+Публичные ответы тенанта содержат только `id`, `name` и `deploy_token_set`. Токена, ключа и ciphertext в них нет.
+
+`GET /api/v1/tenants` отдаёт живых тенантов объектом `{"items":[...]}`. В OpenAPI у `listTenants` нет `limit` и `cursor`, поэтому query пагинации список не режет. Порядок: имя по возрастанию, затем `id`. Удалённый тенант в список не входит.
+
+`GET /api/v1/tenants/{tenantId}` для несуществующего или удалённого тенанта даёт 404 `TENANT_NOT_FOUND`. Невалидный UUID в пути даёт 400 `VALIDATION_ERROR` и `details.field=tenantId`.
+
+`POST /api/v1/tenants` обрезает пробелы у имени. Пустое имя - 400 `VALIDATION_ERROR`, `details.field=name`. Имя длиннее 120 символов отклоняется так же. Повтор живого имени в организации `default` - 409 `CONFLICT`, текст `Имя уже занято`. Необязательный `deploy_token` тоже обрезается: пустая строка не пишет ciphertext, и `deploy_token_set` равен false. Непустой токен шифруется, ответ 201, `deploy_token_set` равен true.
+
+`PATCH /api/v1/ops/tenants/{tenantId}` меняет только поля, которые есть в JSON. Пустое тело равно `{}` и ничего не меняет. `name` обрезается по тем же правилам, занятое имя - 409. Непустой `deploy_token` заменяет ciphertext и ставит версию ключа 1. Пустая строка токена секрет не стирает. `clear_deploy_token=true` обнуляет ciphertext и версию: ответ 200 и `deploy_token_set=false`. Вместе с непустым `deploy_token` это 400 `VALIDATION_ERROR`.
+
+`DELETE /api/v1/ops/tenants/{tenantId}` отвечает 204 без тела. В одной транзакции тенант и его сервисы получают `deleted_at`. У сервисов снимаются алиасы и узел графа вида `service`, строки `doc_section` удаляются, у интеграций, где сервис был целью, `target_service_id` становится пустым. Для каждого живого сервиса-источника вне этого тенанта ставится `job.resolve`: если активный resolve уже есть, ему ставится `rerun_requested`, иначе создаются job `queued` и строка outbox `job.resolve`. Повторный DELETE и следующий GET дают 404 `TENANT_NOT_FOUND`. Имя удалённого тенанта можно занять снова.
+
+На каждом ответе, включая 404, есть заголовок `X-Trace-Id` в формате UUID.
 
 `GET /internal/tenants/{tenantId}/git-credential` предназначен analyzer внутри сети compose. Ответ `{"token":"<plaintext>"}` или `{"token":null}`. Core этот путь обслуживает. Крайний Nginx его не публикует: в ADR-0006 у прокси есть `location /internal/ { return 404; }`.
 
@@ -159,7 +171,17 @@ curl -sS -X POST http://127.0.0.1:8080/api/v1/tenants \
   -d '{"name":"shop","deploy_token":"sample-token"}'
 ```
 
-Ответ 201, `deploy_token_set` равен true, подстроки `sample-token` в теле нет. Список тенантов, правка и удаление подключаются следующей задачей.
+Ответ 201, `deploy_token_set` равен true, подстроки `sample-token` в теле нет.
+
+```bash
+curl -sS http://127.0.0.1:8080/api/v1/tenants
+curl -sS -X PATCH http://127.0.0.1:8080/api/v1/ops/tenants/TENANT_ID \
+  -H 'Content-Type: application/json' \
+  -d '{"clear_deploy_token":true}'
+curl -sS -X DELETE http://127.0.0.1:8080/api/v1/ops/tenants/TENANT_ID
+```
+
+Список не содержит ciphertext. PATCH отвечает 200 и `deploy_token_set=false`. DELETE отвечает 204, следующий GET этого id - 404.
 
 Проверка:
 
