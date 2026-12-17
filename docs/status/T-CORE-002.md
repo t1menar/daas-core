@@ -1,7 +1,7 @@
 # T-CORE-002
 - status: done
 - spec: spec-v1.1
-- pr:
+- pr: https://github.com/t1menar/daas-core/pull/3
 - sha:
 - ac: AC-CORE-054
 - сделано: golang-migrate v4 при старте core применяет pending-миграции ролью daas_migrator из DAAS_MIGRATOR_DATABASE_URL, затем слушает HTTP. SQL вкомпилирован из migrations. 000001_init.up.sql совпадает с docs/data/postgres-ddl.sql тега spec-v1.1 после снятия строк BEGIN; и COMMIT;. spec.lock переведён на spec-v1.1 (коммит d7f6d5f42efe3c87972eedfd7292d527f94e3192). Down удаляет таблицы, функции и enum. Ошибка миграции пишется структурным логом без пароля и DSN, код выхода 1.
