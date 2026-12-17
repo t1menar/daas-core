@@ -1,8 +1,8 @@
 # T-CORE-020
 - status: done
 - spec: spec-v1.1
-- pr: pending
-- sha: pending
+- pr: https://github.com/t1menar/daas-core/pull/13
+- sha: ee36d09160fa5a2fcb3651e052fc689cfd5b2723
 - ac: AC-CORE-019, AC-CORE-020, AC-CORE-021, AC-CORE-032
 - сделано: админка job в `internal/ops`. `GET /api/v1/ops/jobs` фильтрует по `service_id` и `status` и отдаёт `{"items":[...]}`. В OpenAPI у `listJobs` нет `limit` и `cursor`, страницы не добавлялись. `GET /api/v1/ops/jobs/{jobId}` отдаёт схему `Job` с шагами и `diagnose_report`. `POST retry` только из `failed`: в одной транзакции `status=queued`, `attempt+1`, `error_code` очищается, outbox `exchange=daas.jobs` и `routing_key=job.{kind}` без паузы `daas.retry`. При `attempt` уже 5 или другом статусе ответ 409 `JOB_NOT_RETRYABLE`. `POST reanalyze` (от job и от сервиса) и `POST diagnose` создают новый job `queued` и outbox `job.reanalyze` или `job.diagnose`. Активный дубль того же kind (`batching`, `queued`, `running`, `waiting_llm`) даёт 409 `CONFLICT`. `POST cancel` только из `batching` и `queued`: статус `cancelled`, строки `job_commit` этого job удаляются. `running` даёт 409 `JOB_NOT_CANCELLABLE`, статус и коммиты остаются. spec.lock остаётся на spec-v1.1.
 - тесты:
