@@ -1,8 +1,8 @@
 # T-CORE-003
 - status: done
 - spec: spec-v1.1
-- pr:
-- sha:
+- pr: https://github.com/t1menar/daas-core/pull/5
+- sha: c56954e737af0d210b414f39ee563a9d7b2ca481
 - ac: AC-CORE-005, AC-CORE-051, AC-CORE-060, AC-CORE-061
 - сделано: пакет internal/platform/crypto шифрует deploy-токен AES-256-GCM. Префикс формата v1:, nonce 12 байт из crypto/rand, AAD равен 16 байтам UUID тенанта. Encrypt пишет версию ключа 1. Decrypt с версией 1 берёт DAAS_TOKEN_ENCRYPTION_KEY, с версией 0 берёт DAAS_TOKEN_ENCRYPTION_KEY_PREVIOUS. Нет ключа нужной версии - внутренняя ошибка, клиенту она не отдаётся. POST /api/v1/tenants шифрует непустой токен, GET тенанта возвращает только id, name и deploy_token_set. GET /internal/tenants/{tenantId}/git-credential расшифровывает токен. Если текущий ключ открыл ciphertext версии 1, предыдущий ключ не вызывается и строка не меняется. Если текущий не открыл и предыдущий ключ задан, ciphertext переписывается текущим ключом в той же транзакции, колонка остаётся 1. Версия 0 читается предыдущим ключом и сразу становится 1. Отказ обоих ключей даёт 500 TOKEN_DECRYPT_FAILED без изменения строки. Пустой токен - {"token":null}. Токен, ключ и ciphertext в структурный лог не пишутся. Путь /internal/ снаружи закрывает Nginx по ADR-0006, в этом репозитории его конфига нет: core на своём порту путь обслуживает.
 - тесты: unit crypto (круг, подмена tag, чужой AAD, ротация, неверный ключ, битый префикс), unit identity (пропуск предыдущего ключа, ротация, отказ обоих ключей, пустой токен, лог без секрета), интеграция на PostgreSQL 16 (колонка v1:, git-credential, ротация, 500 без UPDATE, лог без токена и ciphertext). golangci-lint v1.64.8. Порог 80% statements для internal, кроме internal/platform.
