@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100 и удаляет сервис. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
 
 ## Слои
 
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка и удаляет сервис. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -182,6 +182,34 @@ curl -sS -X DELETE http://127.0.0.1:8080/api/v1/ops/tenants/TENANT_ID
 ```
 
 Список не содержит ciphertext. PATCH отвечает 200 и `deploy_token_set=false`. DELETE отвечает 204, следующий GET этого id - 404.
+
+## Сервисы
+
+`POST /api/v1/tenants/{tenantId}/services` создаёт сервис. В одной транзакции пишутся сам сервис, ручные ссылки, группы логов и имена env с `source=manual`, job `kind=init` в статусе `queued`, брокерная строка outbox `job.init` (`exchange=daas.jobs`, `state=pending`) и отдельная SSE-строка `job.queued` (`state=published`). Пустой массив не создаёт строк. Алиас, равный имени этого же сервиса, отдельной строкой не пишется. Повтор одного алиаса в теле схлопывается в одну строку. Ответ 202:
+
+```json
+{"service_id":"...","job_id":"...","target_branch":"","target_branch_source":"default","status":"queued"}
+```
+
+`repo_url` обязан быть `https://` без пробелов или `file:///demo/...`. Подстрока `..` не проходит pattern OpenAPI, её отклоняет core до записи: 400 `VALIDATION_ERROR`, `details.field=repo_url`. `repo_path` с `..` или с префиксом `./` даёт 400 и `details.field=repo_path`. Схема `http` тоже даёт 400 и `details.field=repo_url`.
+
+Пустой `target_branch` сохраняется пустой строкой, `target_branch_source=default`. Непустая ветка сохраняется как есть, source `explicit`. Ветка с пробелом или с `..` даёт 400 и `details.field=target_branch`.
+
+Алиас уникален внутри тенанта: он не совпадает с именем или алиасом другого живого сервиса этого тенанта. Иначе 409 `CONFLICT`, `details.field=aliases`, текст `Алиас уже занят`, строка сервиса не создаётся. Такой же алиас в другом тенанте допустим. Если имя нового сервиса совпало с именем или алиасом соседа, ответ 409 `CONFLICT`, текст `Имя уже занято`, без `details.field`. Нет тенанта или он удалён - 404 `TENANT_NOT_FOUND`.
+
+Дубль ручного `key_env` по имени, дубль ссылки по url или дубль группы логов по паре system и selector дают 400 `VALIDATION_ERROR` и `details.field` этой коллекции.
+
+`GET /api/v1/tenants/{tenantId}/services` отдаёт живых сервисов. `limit` от 1 до 100, если параметра нет, берётся 100. Порядок по `id` по возрастанию. `cursor` это id последнего элемента предыдущей страницы, эта строка в следующую страницу не входит. В теле есть `items` и `next_cursor`: id последнего элемента страницы или `null`, если страница последняя. Удалённый сервис в список не входит. Нет тенанта - 404 `TENANT_NOT_FOUND`.
+
+`DELETE /api/v1/ops/services/{serviceId}` отвечает 204 без тела. В одной транзакции сервис получает `deleted_at`, строки `service_alias` удаляются, узел графа вида `service` удаляется, у интеграций, где сервис был целью, `target_service_id` становится пустым. Для каждого живого сервиса-источника, кроме самого удаляемого, ставится `job.resolve`. Если активный resolve уже есть, новая строка не создаётся, а действующей ставится `rerun_requested`. Иначе создаются job `queued` и строка outbox `job.resolve` в `daas.jobs`. Строки `doc_section` при удалении сервиса остаются: их снимает удаление тенанта. Повторный DELETE даёт 404 `SERVICE_NOT_FOUND`, текст `Сервис не найден`. Имя и алиас удалённого сервиса можно занять снова.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/v1/tenants/TENANT_ID/services \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"checkout","repo_url":"https://github.com/example/checkout","aliases":["checkout-svc"],"log_groups":[{"system":"loki","selector":"app=checkout"}],"links":[],"key_env":[{"name":"CHECKOUT_URL","description":"адрес витрины"}]}'
+curl -sS 'http://127.0.0.1:8080/api/v1/tenants/TENANT_ID/services?limit=100'
+curl -sS -X DELETE http://127.0.0.1:8080/api/v1/ops/services/SERVICE_ID
+```
 
 Проверка:
 
