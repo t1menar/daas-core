@@ -1,0 +1,92 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.12"
+      - name: Install golangci-lint v1.64.8
+        run: |
+          set -euo pipefail
+          curl -sSfL -o /tmp/golangci-lint.tar.gz https://github.com/golangci/golangci-lint/releases/download/v1.64.8/golangci-lint-1.64.8-linux-amd64.tar.gz
+          tar -C /tmp -xzf /tmp/golangci-lint.tar.gz
+          sudo install -m 0755 /tmp/golangci-lint-1.64.8-linux-amd64/golangci-lint /usr/local/bin/golangci-lint
+      - name: Lint
+        run: golangci-lint run --timeout 5m
+
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.12"
+      # Порог 80% statements: пакеты internal, кроме internal/platform.
+      - name: Unit tests with 80% statement threshold
+        run: bash scripts/check-unit.sh
+
+  contracts:
+    name: contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read spec.lock
+        id: lock
+        run: |
+          set -euo pipefail
+          repo="$(grep '^repo=' spec.lock | head -n1 | cut -d= -f2-)"
+          tag="$(grep '^tag=' spec.lock | head -n1 | cut -d= -f2- || true)"
+          sha="$(grep '^sha=' spec.lock | head -n1 | cut -d= -f2- || true)"
+          if [[ -n "$tag" && -n "$sha" ]]; then
+            echo "spec.lock: допустим только tag= или только sha=" >&2
+            exit 1
+          fi
+          if [[ -n "$tag" ]]; then
+            ref="$tag"
+          elif [[ -n "$sha" ]]; then
+            ref="$sha"
+          else
+            echo "spec.lock: нет tag= и нет sha=" >&2
+            exit 1
+          fi
+          case "$repo" in
+            https://github.com/*) ;;
+            *)
+              echo "spec.lock: repo= должен быть https://github.com/..." >&2
+              exit 1
+              ;;
+          esac
+          slug="${repo#https://github.com/}"
+          slug="${slug%.git}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "repository=$slug" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lock.outputs.repository }}
+          ref: ${{ steps.lock.outputs.ref }}
+          path: spec
+      - name: Check contracts
+        run: bash scripts/check-contracts.sh
+
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build linux/amd64 and linux/arm64
+        run: docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly .
