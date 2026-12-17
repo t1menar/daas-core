@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100, читает паспорт, правит ручные поля и удаляет сервис. API разделов отдаёт оглавление сервиса, тело текущего раздела и историю версий. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Процесс поднимает единственный диспетчер outbox и приёмник `q.dlq`. Reaper подключается следующей задачей.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100, читает паспорт, правит ручные поля и удаляет сервис. API разделов отдаёт оглавление сервиса, тело текущего раздела и историю версий. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. `GET /api/v1/graph` собирает узлы и по одной линии на пару. Процесс поднимает единственный диспетчер outbox и приёмник `q.dlq`. Reaper подключается следующей задачей.
 
 ## Слои
 
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка, собирает паспорт, правит ручные поля и удаляет сервис. `internal/docs` читает оглавление, текущее тело раздела и версии от новых к старым. `internal/platform/outbox` - единственный публикатор брокера. `internal/ops` принимает `q.dlq`. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка, собирает паспорт, правит ручные поля и удаляет сервис. `internal/docs` читает оглавление, текущее тело раздела и версии от новых к старым. `internal/graph` собирает узлы живых сервисов, заглушки, базы и брокеры, склеивает активные интеграции в одну линию на пару и обходит соседей для impact. `internal/platform/outbox` - единственный публикатор брокера. `internal/ops` принимает `q.dlq`. Резолвер, поиск, CI, SSE и reaper подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -251,6 +251,29 @@ curl -sS http://127.0.0.1:8080/readyz
 `GET /healthz` не ходит в Postgres, RabbitMQ и Qdrant. Ответ `{"status":"ok"}`. На каждом ответе есть заголовок `X-Trace-Id` (UUID).
 
 `GET /readyz` выполняет `SELECT 1`, открывает AMQP и запрашивает `GET {DAAS_QDRANT_URL}/collections`. Если зависимость недоступна, ответ 503 и код `NOT_READY`. Текст ошибки на русском, без DSN и без ключей. Поле `details` пустой объект. Недоступный Postgres даёт сообщение `Postgres недоступен`.
+
+## Граф
+
+`GET /api/v1/graph` не отдаёт координаты. В узлах все `graph_node` живых сервисов, а также stub, database и broker. Узел сервиса или владельца с `deleted_at` и узел удалённого тенанта в ответ не входят. Узел `database` получает `parent_id` узла сервиса-владельца. У stub `tenant_id` пустой. Кандидаты `ambiguous` идут по `service_id` по возрастанию.
+
+Ребро не хранится в базе. Core группирует активные интеграции: источник - узел сервиса `source_service_id`, цель - `target_node_id`, а если он пуст, узел сервиса `target_service_id`. Ключ пары - меньший uuid узла и больший, `id` ребра равен `{min}:{max}`. `bidirectional=true`, если внутри пары есть интеграции в обе стороны. Иначе стрелка идёт от фактического источника к цели. `badge` считает активные интеграции пары по `http`, `grpc`, `broker` и `db`. Неактивные строки не входят.
+
+`ui_state=confirmed`, только если каждая интеграция пары `high`. Иначе `assumed`. У самой интеграции `ui_state=confirmed` только при `high`. Фронтенд правило не пересчитывает.
+
+Query `tenant_id` узлы не фильтрует. `foreign=true`, если он задан и `tenant_id` узла другой, в том числе пустой. Без query у всех узлов `foreign=false`.
+
+`GET /api/v1/graph/pairs/{sourceServiceId}/{targetNodeId}/integrations` возвращает интеграции этой пары и тот же `ui_state` ребра. Первый параметр может быть id узла или id сервиса-источника, второй - id узла цели. Нет такой линии - 404 `SERVICE_NOT_FOUND`, текст `Пара не найдена`.
+
+`GET /api/v1/services/{serviceId}/integrations` отдаёт активные интеграции, где сервис источник или цель, включая цель-узел базы или брокера этого сервиса. Нет живого сервиса - 404 `Сервис не найден`.
+
+`GET /api/v1/services/{serviceId}/impact` обходит активные рёбра в ширину в обе стороны. Глубина query `depth` от 1 до 5. Если параметра нет, берётся `DAAS_IMPACT_DEPTH` (по умолчанию 3). Повторный приход в узел не увеличивает глубину. В ответе не больше 200 узлов, при упоре `truncated=true`. Заглушка приходит с `service_id=null` и `stub_key`. У сервиса без узла графа список пустой. Нет сервиса - 404 `SERVICE_NOT_FOUND`.
+
+```bash
+curl -sS 'http://127.0.0.1:8080/api/v1/graph?tenant_id=TENANT_ID'
+curl -sS http://127.0.0.1:8080/api/v1/graph/pairs/SOURCE_SERVICE_ID/TARGET_NODE_ID/integrations
+curl -sS http://127.0.0.1:8080/api/v1/services/SERVICE_ID/integrations
+curl -sS 'http://127.0.0.1:8080/api/v1/services/SERVICE_ID/impact?depth=3'
+```
 
 ## Ошибки HTTP
 

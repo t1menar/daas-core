@@ -1,0 +1,12 @@
+# T-CORE-008
+- status: done
+- spec: spec-v1.1
+- pr:
+- sha:
+- ac: AC-CORE-014, AC-CORE-015, AC-CORE-049
+- сделано: GET /api/v1/graph собирает узлы живых сервисов, stub, database и broker и одну линию на пару узлов. Ключ ребра {min}:{max}. bidirectional=true, если интеграции идут в обе стороны. badge считает активные интеграции по http, grpc, broker и db. ui_state=confirmed только когда каждая интеграция пары high, иначе assumed. У интеграции свой ui_state по её confidence. Query tenant_id узлы не фильтрует: foreign=true, если tenant_id узла другой, включая пустой. Без query foreign=false. Удалённые сервисы и тенанты в граф не входят. Узел database получает parent_id узла сервиса-владельца. Кандидаты stub идут по service_id по возрастанию. GET пары возвращает интеграции линии и тот же ui_state. GET интеграций сервиса отдаёт активные строки, где сервис источник или цель. GET impact обходит активные рёбра в ширину в обе стороны, глубина 1..5 или DAAS_IMPACT_DEPTH, не больше 200 узлов, truncated при упоре. Повторный приход в узел глубину не увеличивает. spec.lock остаётся на spec-v1.1 (коммит d7f6d5f42efe3c87972eedfd7292d527f94e3192).
+- тесты:
+  - AC-CORE-014: TestACCore014OneLineBidirectionalBadge, TestUIStateAssumedWhenAnyNotHigh, TestInactiveDoesNotChangeLine, TestUnidirectionalKeepsArrow, TestHandlerGraphJSON, TestDBACCore014OneLine
+  - AC-CORE-015: TestACCore015Foreign, TestHandlerGraphJSON, TestDBACCore015Foreign
+  - AC-CORE-049: TestACCore049ImpactChain, TestImpactIncomingAndStub, TestImpactVisitsNodeOnce, TestImpactTruncatesAt200, TestHandlerPairImpactAndErrors, TestDBACCore049Impact
+  - дополнительно: TestDatabaseParentAndStubCandidates, TestDeletedServiceExcluded, TestTargetNodeWinsOverService, TestTargetServiceFallback, TestPairReturnsSameUIState, TestServiceIntegrationsBothSides, TestImpactMissingService, TestEmptyLiveServiceHasNoNeighbors, TestStoreErrorHidesSecret, TestRepoConnectHidesDSN, TestDBPairFieldsAndDeleted, TestDBDatabaseStubBroker
