@@ -1,8 +1,8 @@
 # T-CORE-005
 - status: done
 - spec: spec-v1.1
-- pr:
-- sha:
+- pr: https://github.com/t1menar/daas-core/pull/7
+- sha: 138c865622b5b7c77f5e5a830c02954280f1882d
 - ac: AC-CORE-003, AC-CORE-004, AC-CORE-031, AC-CORE-036, AC-CORE-042, AC-CORE-043
 - сделано: POST /api/v1/tenants/{tenantId}/services пишет сервис, ручные ссылки, группы логов и key_env с source=manual, job init в статусе queued, брокер outbox job.init и SSE job.queued. Пустой массив строк не создаёт. Пустой target_branch остаётся пустым со source=default, непустой сохраняется как есть со source=explicit. Алиас уникален в тенанте и не совпадает с именем или алиасом другого сервиса: конфликт даёт 409 CONFLICT и details.field=aliases, строка не создаётся. Тот же алиас в другом тенанте записывается. Список живых сервисов идёт по id по возрастанию, страница до 100, next_cursor равен id последнего элемента или null. DELETE /api/v1/ops/services/{serviceId} ставит deleted_at, снимает алиасы и узел service, обнуляет target_service_id и ставит job.resolve источникам (активному resolve ставит rerun_requested). Повторный DELETE даёт 404 SERVICE_NOT_FOUND. doc_section при удалении сервиса остаётся. spec.lock остаётся на spec-v1.1.
 - тесты:
