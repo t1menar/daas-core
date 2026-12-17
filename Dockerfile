@@ -4,8 +4,10 @@
 FROM --platform=$BUILDPLATFORM golang:1.23.12-alpine3.21 AS build
 WORKDIR /src
 ENV CGO_ENABLED=0
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd ./cmd
+COPY internal ./internal
 ARG TARGETOS
 ARG TARGETARCH
 RUN GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" go build -trimpath -o /out/core ./cmd/core

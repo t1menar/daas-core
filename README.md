@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-На этапе S0 процесс отвечает на `GET /healthz`. Остальные сценарии (тенанты, паспорт, граф, поиск, CI, SSE, операции) подключаются следующими задачами. Контракт HTTP и схема базы уже закреплены файлами сверки.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог и отвечает на `GET /healthz` и `GET /readyz`. Файлы миграций лежат в `migrations`. Применение миграций, диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
 
 ## Слои
 
@@ -39,35 +39,15 @@ daas-core/
   internal/platform/qdrant/search.go
   internal/platform/crypto/token.go
   internal/platform/outbox/dispatcher.go
-  internal/identity/model.go
-  internal/identity/service.go
-  internal/identity/repo.go
-  internal/identity/handler.go
-  internal/catalog/model.go
-  internal/catalog/service.go
-  internal/catalog/repo.go
-  internal/catalog/handler.go
-  internal/docs/model.go
-  internal/docs/service.go
-  internal/docs/repo.go
-  internal/docs/handler.go
-  internal/graph/model.go
-  internal/graph/service.go
-  internal/graph/repo.go
-  internal/graph/handler.go
-  internal/resolver/service.go
-  internal/resolver/repo.go
-  internal/resolver/worker.go
-  internal/search/service.go
-  internal/search/handler.go
-  internal/ci/service.go
-  internal/ci/handler.go
-  internal/ci/batcher.go
-  internal/ops/service.go
-  internal/ops/handler.go
-  internal/ops/dlq_worker.go
-  internal/ops/reaper.go
-  internal/sse/handler.go
+  internal/identity/
+  internal/catalog/
+  internal/docs/
+  internal/graph/
+  internal/resolver/
+  internal/search/
+  internal/ci/
+  internal/ops/
+  internal/sse/
   migrations/000001_init.up.sql
   migrations/000001_init.down.sql
   contracts/routes.txt
@@ -76,25 +56,89 @@ daas-core/
   README.md
 ```
 
-Сейчас в репозитории есть `cmd/core` (`GET /healthz`), миграция `migrations/000001_init.up.sql`, список маршрутов `contracts/routes.txt`, линтер, Dockerfile и CI. Каталогов `internal` и файла `migrations/000001_init.down.sql` в S0 нет: их добавляют следующие задачи. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`. Пока таких пакетов нет, порог не нарушен.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant, разбор ключа шифрования. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. Их сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+
+`migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
 ## Переменные окружения
 
-Сейчас процесс читает только `DAAS_CORE_HTTP_ADDR`. Если переменная пустая, адрес `:8080`. Остальные переменные из спеки этот каркас не читает.
+Конфигурационных файлов нет. Пустая строка значит, что переменная не задана. Если у переменной есть дефолт, он подставляется в коде. Чужие переменные процесс не читает.
+
+Обязательные, без них процесс завершается с кодом 1 и одной JSON-строкой `CONFIG_INVALID`:
+
+| Переменная | Смысл |
+| --- | --- |
+| `DAAS_DATABASE_URL` | DSN роли `daas_core` |
+| `DAAS_MIGRATOR_DATABASE_URL` | DSN роли `daas_migrator` |
+| `DAAS_RABBITMQ_URL` | AMQP URL |
+| `DAAS_TOKEN_ENCRYPTION_KEY` | base64, ровно 32 байта |
+
+`DAAS_TOKEN_ENCRYPTION_KEY_PREVIOUS` необязателен. Если он задан, это тоже base64 из 32 байт. Иначе старт падает с `CONFIG_INVALID`. Значения ключей и пароли в лог не пишутся. DSN в логе содержит схему, хост, имя базы и пользователя, без пароля.
+
+`DAAS_CLOCK_NOW` читается только при `DAAS_PROFILE=test` и только как момент RFC3339. В других профилях переменная игнорируется.
+
+Дефолты, если переменная не задана:
+
+| Переменная | Дефолт |
+| --- | --- |
+| `DAAS_QDRANT_URL` | `http://qdrant:6333` |
+| `DAAS_QDRANT_API_KEY` | пусто |
+| `DAAS_QDRANT_ALIAS` | `docs_active` |
+| `DAAS_CORE_HTTP_ADDR` | `:8080` |
+| `DAAS_PUBLIC_BASE_URL` | `http://localhost:8080` |
+| `DAAS_LOG_LEVEL` | `info` (`debug`, `info`, `warn`, `error`) |
+| `DAAS_STALE_AFTER_DAYS` | `90` |
+| `DAAS_UPDATE_BATCH_WINDOW_SEC` | `30` |
+| `DAAS_UPDATE_BATCH_MAX_COMMITS` | `20` |
+| `DAAS_UPDATE_BATCH_MAX_WAIT_SEC` | `120` |
+| `DAAS_UPDATE_DIFF_MAX_BYTES` | `524288` |
+| `DAAS_UPDATE_DIFF_MAX_FILES` | `80` |
+| `DAAS_UPDATE_DIFF_MAX_UNCOMPRESSED_BYTES` | `5242880` |
+| `DAAS_UPDATE_DIFF_MAX_COMPRESSED_BYTES` | `1048576` |
+| `DAAS_SSE_RETENTION_HOURS` | `24` |
+| `DAAS_SSE_CLEAN_INTERVAL_SEC` | `3600` |
+| `DAAS_SSE_HEARTBEAT_SEC` | `15` |
+| `DAAS_JOB_STALE_AFTER_SEC` | `90` |
+| `DAAS_JOB_REAPER_INTERVAL_SEC` | `60` |
+| `DAAS_JOB_MAX_ATTEMPTS` | `5` |
+| `DAAS_RABBIT_PREFETCH_INDEX` | `4` |
+| `DAAS_RABBIT_HEARTBEAT_SEC` | `30` |
+| `DAAS_RRF_K` | `60` |
+| `DAAS_RRF_DENSE_LIMIT` | `40` |
+| `DAAS_RRF_SPARSE_LIMIT` | `40` |
+| `DAAS_SEARCH_LIMIT` | `20` |
+| `DAAS_IMPACT_DEPTH` | `3` |
+
+Плейсхолдеры для локального запуска: `.env.example`.
 
 ## Локальный запуск
 
+Нужны четыре обязательные переменные. Пример с плейсхолдерами:
+
 ```bash
+export DAAS_DATABASE_URL=postgres://daas_core:change-me@127.0.0.1:5432/daas?sslmode=disable
+export DAAS_MIGRATOR_DATABASE_URL=postgres://daas_migrator:change-me@127.0.0.1:5432/daas?sslmode=disable
+export DAAS_RABBITMQ_URL=amqp://daas:change-me@127.0.0.1:5672/
+export DAAS_TOKEN_ENCRYPTION_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 go run ./cmd/core
 ```
+
+`AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=` это 32 нулевых байта в base64, пример длины, не настоящий ключ. Свой ключ: `openssl rand -base64 32`.
 
 Проверка:
 
 ```bash
 curl -sS http://127.0.0.1:8080/healthz
+curl -sS http://127.0.0.1:8080/readyz
 ```
 
-Ответ: `{"status":"ok"}`.
+`GET /healthz` не ходит в Postgres, RabbitMQ и Qdrant. Ответ `{"status":"ok"}`. На каждом ответе есть заголовок `X-Trace-Id` (UUID).
+
+`GET /readyz` выполняет `SELECT 1`, открывает AMQP и запрашивает `GET {DAAS_QDRANT_URL}/collections`. Если зависимость недоступна, ответ 503 и код `NOT_READY`. Текст ошибки на русском, без DSN и без ключей. Поле `details` пустой объект.
+
+Лог пишется в stdout одним JSON-объектом на строку. Обязательные поля: `ts` (RFC3339Nano, UTC), `level`, `service` (`core`), `msg`. Уровень задаёт `DAAS_LOG_LEVEL`.
+
+Если обязательной переменной нет или ключ не декодируется в 32 байта, процесс пишет одну строку с `msg` `CONFIG_INVALID` и завершается с кодом 1.
 
 ## Локальные проверки
 
@@ -128,11 +172,16 @@ bash scripts/check-contracts.sh
 docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly .
 ```
 
-Одна архитектура для локального запуска:
+Одна архитектура для локального запуска. Без обязательных переменных контейнер завершается с кодом 1.
 
 ```bash
 docker build -t daas-core .
-docker run --rm -p 8080:8080 daas-core
+docker run --rm -p 8080:8080 \
+  -e DAAS_DATABASE_URL=postgres://daas_core:change-me@postgres:5432/daas?sslmode=disable \
+  -e DAAS_MIGRATOR_DATABASE_URL=postgres://daas_migrator:change-me@postgres:5432/daas?sslmode=disable \
+  -e DAAS_RABBITMQ_URL=amqp://daas:change-me@rabbitmq:5672/ \
+  -e DAAS_TOKEN_ENCRYPTION_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+  daas-core
 ```
 
 ## Спека
