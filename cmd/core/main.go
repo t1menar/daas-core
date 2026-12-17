@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/t1menar/daas-core/internal/identity"
 	"github.com/t1menar/daas-core/internal/platform/config"
+	"github.com/t1menar/daas-core/internal/platform/crypto"
 	"github.com/t1menar/daas-core/internal/platform/httpx"
 	"github.com/t1menar/daas-core/internal/platform/log"
 	"github.com/t1menar/daas-core/internal/platform/postgres"
@@ -56,10 +58,20 @@ func prepare(environ []string, stdout io.Writer) (config.Config, http.Handler, i
 	logger = log.New(stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
 	logger.Info("config", "config", cfg)
-	return cfg, newHandler(cfg), 0
+	handler, err := newHandler(cfg)
+	if err != nil {
+		logger.Error("CONFIG_INVALID", "env", "DAAS_TOKEN_ENCRYPTION_KEY", "reason", config.ReasonKey)
+		return config.Config{}, nil, 1
+	}
+	return cfg, handler, 0
 }
 
-func newHandler(cfg config.Config) http.Handler {
+func newHandler(cfg config.Config) (http.Handler, error) {
+	box, err := crypto.New(cfg.TokenKey(), cfg.TokenKeyPrevious())
+	if err != nil {
+		return nil, err
+	}
+	svc := identity.NewService(identity.NewRepo(cfg.DatabaseURL()), box)
 	return httpx.New(httpx.Deps{
 		Postgres: func(ctx context.Context) error {
 			return postgres.Ping(ctx, cfg.DatabaseURL())
@@ -70,7 +82,10 @@ func newHandler(cfg config.Config) http.Handler {
 		Qdrant: func(ctx context.Context) error {
 			return qdrant.CheckCollections(ctx, cfg.QdrantURL, cfg.QdrantAPIKey())
 		},
-	})
+		Mount: func(mux *http.ServeMux) {
+			identity.Mount(mux, svc)
+		},
+	}), nil
 }
 
 func logInvalid(logger *slog.Logger, err error) {

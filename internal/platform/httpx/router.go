@@ -10,11 +10,12 @@ import (
 	"time"
 )
 
-// Deps задаёт проверки readyz. Nil считается недоступной зависимостью.
+// Deps задаёт проверки readyz и дополнительные маршруты. Nil считается недоступной зависимостью.
 type Deps struct {
 	Postgres func(context.Context) error
 	Rabbit   func(context.Context) error
 	Qdrant   func(context.Context) error
+	Mount    func(*http.ServeMux)
 }
 
 type healthBody struct {
@@ -33,6 +34,9 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		readyz(w, r, deps)
 	})
+	if deps.Mount != nil {
+		deps.Mount(mux)
+	}
 	return Wrap(mux)
 }
 
@@ -86,6 +90,11 @@ func withTrace(next http.Handler) http.Handler {
 }
 
 func traceFrom(ctx context.Context) string {
+	return TraceID(ctx)
+}
+
+// TraceID возвращает X-Trace-Id запроса или пустую строку.
+func TraceID(ctx context.Context) string {
 	id, _ := ctx.Value(traceKey{}).(string)
 	return id
 }

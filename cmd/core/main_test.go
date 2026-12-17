@@ -120,6 +120,33 @@ func TestRunStopsWhenMigrateFails(t *testing.T) {
 	}
 }
 
+func TestGitCredentialRouteIsWired(t *testing.T) {
+	env := replace(validEnv(), "DAAS_DATABASE_URL", "postgres://daas_core:pwcore@127.0.0.1:1/daas?sslmode=disable&connect_timeout=1")
+	var buf bytes.Buffer
+	_, handler, code := prepare(env, &buf)
+	if code != 0 || handler == nil {
+		t.Fatalf("код %d лог %s", code, buf.String())
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/tenants/00000000-0000-4000-8000-000000000099/git-credential", nil))
+	if rec.Code == http.StatusNotFound && bytes.Contains(rec.Body.Bytes(), []byte("SERVICE_NOT_FOUND")) {
+		t.Fatal("маршрут git-credential не подключён")
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte("pwcore")) || bytes.Contains(buf.Bytes(), []byte("pwcore")) {
+		t.Fatalf("пароль в ответе %s лог %s", rec.Body.Bytes(), buf.Bytes())
+	}
+	post := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants", strings.NewReader(`{"name":"shop","deploy_token":"sample-token"}`))
+	req.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(post, req)
+	if post.Code == http.StatusNotFound && bytes.Contains(post.Body.Bytes(), []byte("SERVICE_NOT_FOUND")) {
+		t.Fatal("маршрут создания тенанта не подключён")
+	}
+	if bytes.Contains(post.Body.Bytes(), []byte("sample-token")) || bytes.Contains(buf.Bytes(), []byte("sample-token")) {
+		t.Fatalf("токен в ответе %s лог %s", post.Body.Bytes(), buf.Bytes())
+	}
+}
+
 func TestServeHealthz(t *testing.T) {
 	var buf bytes.Buffer
 	_, handler, code := prepare(validEnv(), &buf)

@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. `POST /api/v1/tenants` создаёт тенанта и шифрует необязательный deploy-токен. `GET /api/v1/tenants/{tenantId}` отдаёт тенанта без секрета. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
 
 ## Слои
 
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant, разбор ключа шифрования. HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. Их сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` создаёт и читает тенанта и отдаёт git-credential. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -137,6 +137,30 @@ go run ./cmd/core
 
 `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=` это 32 нулевых байта в base64, пример длины, не настоящий ключ. Свой ключ: `openssl rand -base64 32`.
 
+## Deploy-токен
+
+Необязательный `deploy_token` при `POST /api/v1/tenants` шифруется пакетом `internal/platform/crypto`, алгоритм AES-256-GCM.
+
+- Ключ версии 1: `DAAS_TOKEN_ENCRYPTION_KEY`.
+- Предыдущий ключ: `DAAS_TOKEN_ENCRYPTION_KEY_PREVIOUS`. Если переменная не задана, предыдущего ключа нет, и для расшифровки он не вызывается.
+- В `deploy_token_ciphertext` лежит `v1:` и base64 от 12 байт nonce (`crypto/rand`), ciphertext и tag (последние 16 байт). Префикс `v1:` - версия формата, не версия ключа.
+- `Encrypt` пишет `deploy_token_key_version=1`. AAD - 16 байт UUID тенанта, поэтому ciphertext нельзя перенести в строку другого тенанта.
+- Пустой токен после обрезки пробелов оставляет обе колонки пустыми.
+
+Публичные `POST /api/v1/tenants` и `GET /api/v1/tenants/{tenantId}` возвращают `id`, `name` и `deploy_token_set`. Токена, ключа и ciphertext в этих ответах нет.
+
+`GET /internal/tenants/{tenantId}/git-credential` предназначен analyzer внутри сети compose. Ответ `{"token":"<plaintext>"}` или `{"token":null}`. Core этот путь обслуживает. Крайний Nginx его не публикует: в ADR-0006 у прокси есть `location /internal/ { return 404; }`.
+
+Чтение идёт так. Если версия ключа в колонке равна 1 и текущий ключ открыл ciphertext, предыдущий ключ не вызывается и строка не переписывается. Если текущий ключ не открыл и предыдущий ключ задан, тот же запрос пробует предыдущий и в этой транзакции записывает новый ciphertext текущим ключом. Колонка остаётся 1. Если в базе уже лежит версия 0, чтение идёт предыдущим ключом и сразу переписывает строку в версию 1. Если не открыл ни один заданный ключ, ответ 500 и код `TOKEN_DECRYPT_FAILED`, текст `Токен не расшифрован`. Ciphertext и версия ключа не меняются. Токен, ключ шифрования и ciphertext в структурный лог не пишутся.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/v1/tenants \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"shop","deploy_token":"sample-token"}'
+```
+
+Ответ 201, `deploy_token_set` равен true, подстроки `sample-token` в теле нет. Список тенантов, правка и удаление подключаются следующей задачей.
+
 Проверка:
 
 ```bash
@@ -178,7 +202,7 @@ curl -sS -D - -X POST http://127.0.0.1:8080/api/v1/tenants \
   -d '{}'
 ```
 
-Ответ 400, код `VALIDATION_ERROR`, `details.field` равен `name`. Создание тенанта подключается следующей задачей: корректное тело сейчас заканчивается конвертом 404, записи в базу нет.
+Ответ 400, код `VALIDATION_ERROR`, `details.field` равен `name`. Корректное тело создаёт тенанта и, если `deploy_token` после обрезки пробелов не пуст, пишет ciphertext с префиксом `v1:`. В ответе секрета нет.
 
 Лог пишется в stdout одним JSON-объектом на строку. Обязательные поля: `ts` (RFC3339Nano, UTC), `level`, `service` (`core`), `msg`. Уровень задаёт `DAAS_LOG_LEVEL`.
 
