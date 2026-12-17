@@ -29,13 +29,30 @@ jobs:
   unit:
     name: unit
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: daas
+          POSTGRES_PASSWORD: change-me
+          POSTGRES_DB: daas
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U daas -d daas"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.12"
       # Порог 80% statements: пакеты internal, кроме internal/platform.
+      # TestMigrate поднимает схему на чистом PostgreSQL 16.
       - name: Unit tests with 80% statement threshold
+        env:
+          DAAS_TEST_DATABASE_URL: postgres://daas:change-me@127.0.0.1:5432/daas?sslmode=disable
         run: bash scripts/check-unit.sh
 
   contracts:
