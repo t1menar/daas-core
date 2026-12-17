@@ -1,39 +1,85 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
+	"time"
+
+	"github.com/t1menar/daas-core/internal/platform/config"
+	"github.com/t1menar/daas-core/internal/platform/httpx"
+	"github.com/t1menar/daas-core/internal/platform/log"
+	"github.com/t1menar/daas-core/internal/platform/postgres"
+	"github.com/t1menar/daas-core/internal/platform/qdrant"
+	"github.com/t1menar/daas-core/internal/platform/rabbit"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", "core")
-	slog.SetDefault(logger)
-	addr := os.Getenv("DAAS_CORE_HTTP_ADDR")
-	if addr == "" {
-		addr = ":8080"
+	os.Exit(run(os.Environ(), os.Stdout))
+}
+
+func run(environ []string, stdout io.Writer) int {
+	cfg, handler, code := prepare(environ, stdout)
+	if code != 0 {
+		return code
 	}
 	server := &http.Server{
-		Addr:    addr,
-		Handler: newMux(),
+		Addr:              cfg.HTTPAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
-	if err := server.ListenAndServe(); err != nil {
-		logger.Error("http server stopped", "err", err)
-		os.Exit(1)
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("http", "err", err.Error())
+		return 1
 	}
+	return 0
 }
 
-func newMux() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", healthz)
-	return mux
+func prepare(environ []string, stdout io.Writer) (config.Config, http.Handler, int) {
+	logger := log.New(stdout, "info")
+	slog.SetDefault(logger)
+	cfg, err := config.Load(environ)
+	if err != nil {
+		logInvalid(logger, err)
+		return config.Config{}, nil, 1
+	}
+	logger = log.New(stdout, cfg.LogLevel)
+	slog.SetDefault(logger)
+	logger.Info("config", "config", cfg)
+	return cfg, newHandler(cfg), 0
 }
 
-func healthz(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(map[string]string{"status": "ok"}); err != nil {
-		slog.Error("healthz encode", "err", err)
+func newHandler(cfg config.Config) http.Handler {
+	return httpx.New(httpx.Deps{
+		Postgres: func(ctx context.Context) error {
+			return postgres.Ping(ctx, cfg.DatabaseURL())
+		},
+		Rabbit: func(ctx context.Context) error {
+			return rabbit.Ping(ctx, cfg.RabbitMQURL(), time.Duration(cfg.RabbitHeartbeatSec)*time.Second)
+		},
+		Qdrant: func(ctx context.Context) error {
+			return qdrant.CheckCollections(ctx, cfg.QdrantURL, cfg.QdrantAPIKey())
+		},
+	})
+}
+
+func logInvalid(logger *slog.Logger, err error) {
+	envName := ""
+	reason := ""
+	var inv *config.InvalidError
+	if errors.As(err, &inv) {
+		names := make([]string, 0, len(inv.Problems))
+		reasons := make([]string, 0, len(inv.Problems))
+		for _, problem := range inv.Problems {
+			names = append(names, problem.Env)
+			reasons = append(reasons, problem.Reason)
+		}
+		envName = strings.Join(names, ",")
+		reason = strings.Join(reasons, ",")
 	}
+	logger.Error("CONFIG_INVALID", "env", envName, "reason", reason)
 }

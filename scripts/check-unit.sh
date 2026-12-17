@@ -32,6 +32,14 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 # shellcheck disable=SC2086
 go test -count=1 -coverprofile="$tmp/coverage.out" $scoped
+# Пакеты без исполняемых statements дают профиль только с mode. Это пустая зона, не 0%.
+data_lines="$(grep -cve '^mode:' -e '^$' "$tmp/coverage.out" || true)"
+if [[ "${data_lines}" -eq 0 ]]; then
+  echo "statements в зоне покрытия: 0"
+  echo "порог statements: ${threshold}% (internal, кроме internal/platform)"
+  echo "statements нет, порог не нарушен"
+  exit 0
+fi
 pct="$(go tool cover -func="$tmp/coverage.out" | awk '/^total:/ { print $3 }')"
 python3 - "$pct" "$threshold" <<'PY'
 import sys
