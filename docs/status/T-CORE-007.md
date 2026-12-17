@@ -1,8 +1,8 @@
 # T-CORE-007
 - status: done
 - spec: spec-v1.1
-- pr:
-- sha:
+- pr: https://github.com/t1menar/daas-core/pull/10
+- sha: 13ac4c268a311c327a4d795bdbb86c420e4fa93c
 - ac: AC-CORE-013
 - сделано: GET /api/v1/services/{serviceId}/sections отдаёт оглавление живого сервиса по position, затем по slug, без тела. GET .../sections/{slug} отдаёт текущее тело из doc_section, body_hash, commit_sha и source_refs. История это тело не подменяет. GET .../sections/{slug}/versions отдаёт снимки от новых к старым, при равном created_at выше больший UUID. В каждой версии есть тело. Отдельного чтения версии по id в OpenAPI нет. Нет сервиса, удалённый сервис и сервис удалённого тенанта дают 404 SERVICE_NOT_FOUND, даже если строки doc_section остались. Нет slug даёт 404 SECTION_NOT_FOUND и для тела, и для списка версий. Раздел без снимков отвечает 200 и пустым items. Разделы другого сервиса и другого тенанта в ответ не попадают. Успешное чтение пишет slog с trace_id, tenant_id, service_id и без Markdown. spec.lock остаётся на spec-v1.1 (коммит d7f6d5f42efe3c87972eedfd7292d527f94e3192).
 - тесты:
