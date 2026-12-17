@@ -153,6 +153,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 	sections := docs.NewService(docs.NewRepo(cfg.DatabaseURL()))
 	graphs := graph.NewService(graph.NewRepo(cfg.DatabaseURL()), cfg.ImpactDepth)
 	resolved := resolver.NewService(resolver.NewRepo(cfg.DatabaseURL()))
+	jobs := ops.NewJobs(ops.NewRepo(cfg.DatabaseURL()))
 	return httpx.New(httpx.Deps{
 		Postgres: func(ctx context.Context) error {
 			return postgres.Ping(ctx, cfg.DatabaseURL())
@@ -169,6 +170,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 			docs.Mount(mux, sections)
 			graph.Mount(mux, graphs)
 			resolver.Mount(mux, resolved)
+			ops.Mount(mux, jobs)
 		},
 	}), nil
 }

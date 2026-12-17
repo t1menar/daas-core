@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100, читает паспорт, правит ручные поля и удаляет сервис. API разделов отдаёт оглавление сервиса, тело текущего раздела и историю версий. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. `GET /api/v1/graph` собирает узлы и по одной линии на пару. Процесс поднимает единственный диспетчер outbox, приёмник `q.dlq` и резолвер `q.resolve`. Reaper подключается следующей задачей.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100, читает паспорт, правит ручные поля и удаляет сервис. API разделов отдаёт оглавление сервиса, тело текущего раздела и историю версий. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. `GET /api/v1/graph` собирает узлы и по одной линии на пару. Админка читает job и выполняет retry, reanalyze, diagnose и cancel. Процесс поднимает единственный диспетчер outbox, приёмник `q.dlq` и резолвер `q.resolve`. Reaper подключается следующей задачей.
 
 ## Слои
 
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка, собирает паспорт, правит ручные поля и удаляет сервис. `internal/docs` читает оглавление, текущее тело раздела и версии от новых к старым. `internal/graph` собирает узлы живых сервисов, заглушки, базы и брокеры, склеивает активные интеграции в одну линию на пару и обходит соседей для impact. `internal/resolver` потребляет `job.resolve` и связывает цели по алиасу, отпечатку и топику. `internal/platform/outbox` - единственный публикатор брокера. `internal/ops` принимает `q.dlq`. Поиск, CI, SSE и reaper подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка, собирает паспорт, правит ручные поля и удаляет сервис. `internal/docs` читает оглавление, текущее тело раздела и версии от новых к старым. `internal/graph` собирает узлы живых сервисов, заглушки, базы и брокеры, склеивает активные интеграции в одну линию на пару и обходит соседей для impact. `internal/resolver` потребляет `job.resolve` и связывает цели по алиасу, отпечатку и топику. `internal/platform/outbox` - единственный публикатор брокера. `internal/ops` принимает `q.dlq` и обслуживает операции job в админке. Поиск, CI, SSE и reaper подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -321,13 +321,41 @@ curl -sS -D - -X POST http://127.0.0.1:8080/api/v1/tenants \
 
 Клиент `internal/platform/rabbit` перед публикацией объявляет обмены `daas.jobs`, `daas.retry`, `daas.dlx` и очереди из AsyncAPI `daas-rabbitmq.yaml`. Отдельной переменной окружения для размера пачки и периода нет: 50 и 1 секунда заданы ADR-0010. Ошибка брокера в лог пишется без URL и без пароля.
 
+## Операции job
+
+Админка читает задачи и ставит четыре мутации из ADR-0023. Других пишущих ручек job нет.
+
+`GET /api/v1/ops/jobs` отдаёт `{"items":[...]}`. В OpenAPI у `listJobs` нет `limit` и `cursor`, поэтому список не режется страницами. Фильтры необязательные и складываются: `service_id` (UUID) и `status` (`batching`, `queued`, `running`, `waiting_llm`, `succeeded`, `failed`, `cancelled`). Неизвестный status даёт 400 `VALIDATION_ERROR`. Порядок: `created_at` по убыванию, затем `id`. Элемент это схема `Job`: идентификаторы, kind, status, attempt, `force_full_reanalysis`, шаги и поля, которые могут быть null: sha, коды ошибок, `token_usage`, `diagnose_report`. Пустой список это `{"items":[]}`.
+
+`GET /api/v1/ops/jobs/{jobId}` отдаёт ту же схему `Job`. Шаги идут в порядке пайплайна: `project_map`, `modules`, `api`, `integrations`, `documentation`, `chunks`. `diagnose_report` это объект JSON или null. Массив и любое другое значение, которое не объект, в ответе становятся null. Нет строки: 404 `JOB_NOT_FOUND`, текст `Задача не найдена`.
+
+`POST /api/v1/ops/jobs/{jobId}/retry` только из `failed`. В одной транзакции: `status=queued`, `attempt` на 1 больше, `error_code` становится NULL, `error_message` не меняется. В outbox пишется строка `exchange=daas.jobs`, `routing_key=job.{kind}`, `state=pending`, без `expiration_ms`. Пауза `daas.retry` здесь не ставится. Payload совпадает со схемой AsyncAPI этого ключа. `attempt` и `trace_id` берутся из этого запроса. Для `update` в payload входят `base_sha`, `head_sha`, `commit_shas` по `position` и `force_full_reanalysis`. Для `index`, если в outbox уже был payload этого job, повтор сохраняет чанки и меняет attempt. Если прежнего payload нет, пишется запасной `IndexJob`: `embedding_source=bge_m3`, пустые `upserts` и `deletes`, `full_rebuild=false`. Ответ 202 и схема `Job`. Если `attempt` уже 5, ответ 409 `JOB_NOT_RETRYABLE`, текст `Попытки задачи исчерпаны`, строка не меняется. Другой статус, включая `succeeded`, тоже 409 `JOB_NOT_RETRYABLE`, текст `Повторить можно только failed job`.
+
+`POST /api/v1/ops/services/{serviceId}/reanalyze` и `POST /api/v1/ops/jobs/{jobId}/reanalyze` создают новый job `kind=reanalyze`, `status=queued`, `attempt=1` и outbox `job.reanalyze`. Ответ 202, схема `ServiceAccepted`: `service_id`, `job_id`, `status`, `target_branch`, `target_branch_source`. Активный reanalyze этого сервиса (статусы `batching`, `queued`, `running`, `waiting_llm`) даёт 409 `CONFLICT`, текст `Активный реанализ уже есть`. `failed`, `succeeded` и `cancelled` не мешают новому. Нет сервиса, сервис удалён или его тенант удалён: 404 `SERVICE_NOT_FOUND`. Нет исходного job: 404 `JOB_NOT_FOUND`.
+
+`POST /api/v1/ops/jobs/{jobId}/diagnose` создаёт job `kind=diagnose` тем же правилом. Активный диагноз даёт 409 `CONFLICT`, текст `Активный диагноз уже есть`. Активный reanalyze диагноз не блокирует: это другой kind. Ответ 202 и `ServiceAccepted`.
+
+`POST /api/v1/ops/jobs/{jobId}/cancel` только из `batching` и `queued`. Статус становится `cancelled`. Строки `job_commit` этого job удаляются, строки другого job и `job_file` остаются. После удаления тот же sha можно записать снова. Ответ 200 и схема `Job`. В брокер ничего не пишется: опубликованное сообщение воркер игнорирует, если к началу обработки статус уже `cancelled`. Другой статус, включая `running`, даёт 409 `JOB_NOT_CANCELLABLE`, текст `Отменить можно только batching или queued`. Статус и коммиты при отказе не меняются.
+
+Чтение и мутация пишут структурный лог с `msg` `ops`, полями `op`, `trace_id`, а для одной задачи ещё `job_id` и `service_id`. У списка в логе есть `count`. Payload, diff и секреты в лог не попадают.
+
+```bash
+curl -sS 'http://127.0.0.1:8080/api/v1/ops/jobs?service_id=SERVICE_ID&status=failed'
+curl -sS http://127.0.0.1:8080/api/v1/ops/jobs/JOB_ID
+curl -sS -X POST http://127.0.0.1:8080/api/v1/ops/jobs/JOB_ID/retry
+curl -sS -X POST http://127.0.0.1:8080/api/v1/ops/services/SERVICE_ID/reanalyze
+curl -sS -X POST http://127.0.0.1:8080/api/v1/ops/jobs/JOB_ID/reanalyze
+curl -sS -X POST http://127.0.0.1:8080/api/v1/ops/jobs/JOB_ID/diagnose
+curl -sS -X POST http://127.0.0.1:8080/api/v1/ops/jobs/JOB_ID/cancel
+```
+
 ## Приёмник q.dlq
 
 `internal/ops` читает очередь `q.dlq` (prefetch 1) и в одной транзакции пишет `dlq_message` со статусом `open` и строку `consumer_inbox`. Потребитель - `dlq-ingest`. Ключ `message_id` - hex SHA-256 канонического JSON payload: UTF-8, ключи объектов отсортированы на всех уровнях, порядок массивов сохранён, разделители `,` и `:` без пробелов.
 
 Повтор того же payload не создаёт вторую строку `dlq_message`: в inbox остаётся тот же sha256. `queue_name` равен `q.dlq`, `routing_key` берётся из `origin_routing_key` конверта `DlqEnvelope`. `job_id` заполняется, только если такой job есть. Битый payload не возвращается в очередь. Сбой записи возвращает сообщение брокеру. Обрыв чтения повторяется через секунду, пока контекст не отменён. Тело payload и текст `error_message` в лог не пишутся.
 
-Ручки retry и discard этой очереди подключаются следующей задачей. Reaper тоже ещё не запущен.
+Ручки retry и discard записей DLQ подключаются следующей задачей. Повтор failed job описан выше и в эту очередь не пишет. Reaper тоже ещё не запущен.
 
 ## Резолвер
 
