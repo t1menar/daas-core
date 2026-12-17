@@ -14,6 +14,7 @@ import (
 
 	"github.com/t1menar/daas-core/internal/catalog"
 	"github.com/t1menar/daas-core/internal/docs"
+	"github.com/t1menar/daas-core/internal/graph"
 	"github.com/t1menar/daas-core/internal/identity"
 	"github.com/t1menar/daas-core/internal/ops"
 	"github.com/t1menar/daas-core/internal/platform/config"
@@ -140,6 +141,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 	svc := identity.NewService(identity.NewRepo(cfg.DatabaseURL()), box)
 	services := catalog.NewService(catalog.NewRepo(cfg.DatabaseURL()))
 	sections := docs.NewService(docs.NewRepo(cfg.DatabaseURL()))
+	graphs := graph.NewService(graph.NewRepo(cfg.DatabaseURL()), cfg.ImpactDepth)
 	return httpx.New(httpx.Deps{
 		Postgres: func(ctx context.Context) error {
 			return postgres.Ping(ctx, cfg.DatabaseURL())
@@ -154,6 +156,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 			identity.Mount(mux, svc)
 			catalog.Mount(mux, services)
 			docs.Mount(mux, sections)
+			graph.Mount(mux, graphs)
 		},
 	}), nil
 }
