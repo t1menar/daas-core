@@ -638,14 +638,34 @@ func ensureRole(ctx context.Context, admin *pgx.Conn, name string, login bool) e
 	default:
 		query = "CREATE ROLE " + ident
 	}
-	if _, err := admin.Exec(ctx, query); err != nil {
+	return execRole(ctx, admin, query, login, ident)
+}
+
+func execRole(ctx context.Context, admin *pgx.Conn, query string, login bool, ident string) error {
+	alter := fmt.Sprintf("ALTER ROLE %s LOGIN PASSWORD '%s'", ident, testRolePassword)
+	var err error
+	for attempt := 0; attempt < 8; attempt++ {
+		_, err = admin.Exec(ctx, query)
+		if err == nil {
+			return nil
+		}
 		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "42710" && login {
-			_, err = admin.Exec(ctx, fmt.Sprintf("ALTER ROLE %s LOGIN PASSWORD '%s'", ident, testRolePassword))
+		if errors.As(err, &pgErr) && pgErr.Code == "42710" {
+			if !login {
+				return nil
+			}
+			_, err = admin.Exec(ctx, alter)
+			if err == nil {
+				return nil
+			}
+		}
+		if errors.As(err, &pgErr) && (pgErr.Code == "XX000" || pgErr.Code == "40001" || pgErr.Code == "40P01") {
+			time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+			continue
 		}
 		return err
 	}
-	return nil
+	return err
 }
 
 func roleDSN(adminDSN, role, dbName string) string {
