@@ -25,6 +25,7 @@ import (
 	"github.com/t1menar/daas-core/internal/platform/postgres"
 	"github.com/t1menar/daas-core/internal/platform/qdrant"
 	"github.com/t1menar/daas-core/internal/platform/rabbit"
+	"github.com/t1menar/daas-core/internal/resolver"
 )
 
 func main() {
@@ -58,6 +59,7 @@ func serve(ctx context.Context, cfg config.Config, handler http.Handler) error {
 	defer func() { _ = broker.Close() }()
 	go runOutbox(workerCtx, cfg, broker)
 	go runDLQ(workerCtx, cfg, broker)
+	go runResolver(workerCtx, cfg, broker)
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           handler,
@@ -90,6 +92,14 @@ func runOutbox(ctx context.Context, cfg config.Config, broker *rabbit.Client) {
 	err := dispatcher.Run(ctx)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("outbox", "err", err.Error())
+	}
+}
+
+func runResolver(ctx context.Context, cfg config.Config, broker *rabbit.Client) {
+	worker := resolver.NewWorker(resolver.NewService(resolver.NewRepo(cfg.DatabaseURL())), resolver.NewRabbitConsumer(broker), slog.Default())
+	err := worker.Run(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("resolver", "err", err.Error())
 	}
 }
 
@@ -142,6 +152,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 	services := catalog.NewService(catalog.NewRepo(cfg.DatabaseURL()))
 	sections := docs.NewService(docs.NewRepo(cfg.DatabaseURL()))
 	graphs := graph.NewService(graph.NewRepo(cfg.DatabaseURL()), cfg.ImpactDepth)
+	resolved := resolver.NewService(resolver.NewRepo(cfg.DatabaseURL()))
 	return httpx.New(httpx.Deps{
 		Postgres: func(ctx context.Context) error {
 			return postgres.Ping(ctx, cfg.DatabaseURL())
@@ -157,6 +168,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 			catalog.Mount(mux, services)
 			docs.Mount(mux, sections)
 			graph.Mount(mux, graphs)
+			resolver.Mount(mux, resolved)
 		},
 	}), nil
 }
