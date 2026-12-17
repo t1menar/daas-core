@@ -180,7 +180,10 @@ func TestHTTPRotationFailureDoesNotLogToken(t *testing.T) {
 
 type fakeUse struct {
 	create func(name, token string) (identity.Tenant, error)
+	list   func() ([]identity.Tenant, error)
 	get    func(id uuid.UUID) (identity.Tenant, error)
+	patch  func(id uuid.UUID, patch identity.TenantPatch) (identity.Tenant, error)
+	remove func(id uuid.UUID) error
 	cred   func(id uuid.UUID) (*string, error)
 }
 
@@ -188,8 +191,29 @@ func (f *fakeUse) CreateTenant(_ context.Context, name, token string) (identity.
 	return f.create(name, token)
 }
 
+func (f *fakeUse) ListTenants(context.Context) ([]identity.Tenant, error) {
+	if f.list == nil {
+		return []identity.Tenant{}, nil
+	}
+	return f.list()
+}
+
 func (f *fakeUse) GetTenant(_ context.Context, id uuid.UUID) (identity.Tenant, error) {
 	return f.get(id)
+}
+
+func (f *fakeUse) PatchTenant(_ context.Context, id uuid.UUID, patch identity.TenantPatch) (identity.Tenant, error) {
+	if f.patch == nil {
+		return identity.Tenant{}, identity.ErrNotFound
+	}
+	return f.patch(id, patch)
+}
+
+func (f *fakeUse) DeleteTenant(_ context.Context, id uuid.UUID) error {
+	if f.remove == nil {
+		return identity.ErrNotFound
+	}
+	return f.remove(id)
 }
 
 func (f *fakeUse) GitCredential(_ context.Context, id uuid.UUID) (*string, error) {

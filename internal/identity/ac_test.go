@@ -335,6 +335,8 @@ func requireCore(t *testing.T) {
 
 func resetTenants(t *testing.T) {
 	t.Helper()
+	execSQL(t, `DELETE FROM outbox`)
+	execSQL(t, `DELETE FROM service`)
 	execSQL(t, `DELETE FROM tenant`)
 }
 

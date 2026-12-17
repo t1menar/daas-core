@@ -1,7 +1,9 @@
 package identity_test
 
 import (
+	"bytes"
 	"context"
+	"sort"
 
 	"github.com/google/uuid"
 
@@ -16,9 +18,10 @@ type memStore struct {
 }
 
 type stored struct {
-	name string
-	ct   *string
-	ver  *int
+	name    string
+	ct      *string
+	ver     *int
+	deleted bool
 }
 
 func newMem() *memStore {
@@ -45,10 +48,66 @@ func (m *memStore) Get(_ context.Context, id uuid.UUID) (identity.Tenant, error)
 		return identity.Tenant{}, m.fail
 	}
 	row, ok := m.rows[id]
-	if !ok {
+	if !ok || row.deleted {
 		return identity.Tenant{}, identity.ErrNotFound
 	}
 	return identity.Tenant{ID: id, Name: row.name, DeployTokenSet: row.ct != nil}, nil
+}
+
+func (m *memStore) List(_ context.Context) ([]identity.Tenant, error) {
+	if m.fail != nil {
+		return nil, m.fail
+	}
+	items := make([]identity.Tenant, 0)
+	for id, row := range m.rows {
+		if row.deleted {
+			continue
+		}
+		items = append(items, identity.Tenant{ID: id, Name: row.name, DeployTokenSet: row.ct != nil})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Name == items[j].Name {
+			return bytes.Compare(items[i].ID[:], items[j].ID[:]) < 0
+		}
+		return items[i].Name < items[j].Name
+	})
+	return items, nil
+}
+
+func (m *memStore) Update(_ context.Context, id uuid.UUID, name *string, write *identity.TokenWrite) (identity.Tenant, error) {
+	if m.fail != nil {
+		return identity.Tenant{}, m.fail
+	}
+	row, ok := m.rows[id]
+	if !ok || row.deleted {
+		return identity.Tenant{}, identity.ErrNotFound
+	}
+	if name != nil && *name != row.name {
+		if other, exists := m.by[*name]; exists && other != id {
+			return identity.Tenant{}, identity.ErrConflict
+		}
+		delete(m.by, row.name)
+		row.name = *name
+		m.by[row.name] = id
+	}
+	if write != nil {
+		row.ct = cloneStr(write.Ciphertext)
+		row.ver = cloneInt(write.Version)
+	}
+	return identity.Tenant{ID: id, Name: row.name, DeployTokenSet: row.ct != nil}, nil
+}
+
+func (m *memStore) Delete(_ context.Context, id uuid.UUID, _ string) error {
+	if m.fail != nil {
+		return m.fail
+	}
+	row, ok := m.rows[id]
+	if !ok || row.deleted {
+		return identity.ErrNotFound
+	}
+	row.deleted = true
+	delete(m.by, row.name)
+	return nil
 }
 
 func (m *memStore) WithToken(_ context.Context, id uuid.UUID, fn func(*identity.TokenRow) error) error {
@@ -56,7 +115,7 @@ func (m *memStore) WithToken(_ context.Context, id uuid.UUID, fn func(*identity.
 		return m.fail
 	}
 	row, ok := m.rows[id]
-	if !ok {
+	if !ok || row.deleted {
 		return identity.ErrNotFound
 	}
 	view := &identity.TokenRow{Ciphertext: cloneStr(row.ct), KeyVersion: cloneInt(row.ver)}
@@ -79,7 +138,7 @@ func (m *memStore) put(id uuid.UUID, name, ciphertext string, version int) {
 
 func (m *memStore) snapshot(id uuid.UUID) (string, int, bool) {
 	row, ok := m.rows[id]
-	if !ok || row.ct == nil || row.ver == nil {
+	if !ok || row.deleted || row.ct == nil || row.ver == nil {
 		return "", 0, false
 	}
 	return *row.ct, *row.ver, true
