@@ -103,8 +103,20 @@ func (c *Client) Publish(ctx context.Context, msg Message) error {
 	return nil
 }
 
+// resolvePrefetch это prefetch очереди q.resolve из graph.md.
+const resolvePrefetch = 4
+
 // ConsumeDLQ читает q.dlq с prefetch 1, пока контекст не отменён.
 func (c *Client) ConsumeDLQ(ctx context.Context, handle func(context.Context, Delivery) error) error {
+	return c.consume(ctx, "q.dlq", "dlq-ingest", 1, handle)
+}
+
+// ConsumeResolve читает q.resolve с prefetch 4, пока контекст не отменён.
+func (c *Client) ConsumeResolve(ctx context.Context, handle func(context.Context, Delivery) error) error {
+	return c.consume(ctx, "q.resolve", "resolver", resolvePrefetch, handle)
+}
+
+func (c *Client) consume(ctx context.Context, queue, consumer string, prefetch int, handle func(context.Context, Delivery) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -130,13 +142,13 @@ func (c *Client) ConsumeDLQ(ctx context.Context, handle func(context.Context, De
 		case <-released:
 		}
 	}()
-	if err := ch.Qos(1, 0, false); err != nil {
+	if err := ch.Qos(prefetch, 0, false); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return errUnavailable
 	}
-	msgs, err := ch.ConsumeWithContext(ctx, "q.dlq", "dlq-ingest", false, false, false, false, nil)
+	msgs, err := ch.ConsumeWithContext(ctx, queue, consumer, false, false, false, false, nil)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
