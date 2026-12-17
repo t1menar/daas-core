@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/t1menar/daas-core/internal/catalog"
 	"github.com/t1menar/daas-core/internal/identity"
 	"github.com/t1menar/daas-core/internal/platform/config"
 	"github.com/t1menar/daas-core/internal/platform/crypto"
@@ -72,6 +73,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 		return nil, err
 	}
 	svc := identity.NewService(identity.NewRepo(cfg.DatabaseURL()), box)
+	services := catalog.NewService(catalog.NewRepo(cfg.DatabaseURL()))
 	return httpx.New(httpx.Deps{
 		Postgres: func(ctx context.Context) error {
 			return postgres.Ping(ctx, cfg.DatabaseURL())
@@ -84,6 +86,7 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 		},
 		Mount: func(mux *http.ServeMux) {
 			identity.Mount(mux, svc)
+			catalog.Mount(mux, services)
 		},
 	}), nil
 }
