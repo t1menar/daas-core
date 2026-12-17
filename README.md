@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100 и удаляет сервис. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Процесс поднимает единственный диспетчер outbox и приёмник `q.dlq`. Reaper подключается следующей задачей.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100, читает паспорт, правит ручные поля и удаляет сервис. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Процесс поднимает единственный диспетчер outbox и приёмник `q.dlq`. Reaper подключается следующей задачей.
 
 ## Слои
 
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка и удаляет сервис. `internal/platform/outbox` - единственный публикатор брокера. `internal/ops` принимает `q.dlq`. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка, собирает паспорт, правит ручные поля и удаляет сервис. `internal/platform/outbox` - единственный публикатор брокера. `internal/ops` принимает `q.dlq`. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -203,11 +203,21 @@ curl -sS -X DELETE http://127.0.0.1:8080/api/v1/ops/tenants/TENANT_ID
 
 `DELETE /api/v1/ops/services/{serviceId}` отвечает 204 без тела. В одной транзакции сервис получает `deleted_at`, строки `service_alias` удаляются, узел графа вида `service` удаляется, у интеграций, где сервис был целью, `target_service_id` становится пустым. Для каждого живого сервиса-источника, кроме самого удаляемого, ставится `job.resolve`. Если активный resolve уже есть, новая строка не создаётся, а действующей ставится `rerun_requested`. Иначе создаются job `queued` и строка outbox `job.resolve` в `daas.jobs`. Строки `doc_section` при удалении сервиса остаются: их снимает удаление тенанта. Повторный DELETE даёт 404 `SERVICE_NOT_FOUND`, текст `Сервис не найден`. Имя и алиас удалённого сервиса можно занять снова.
 
+`GET /api/v1/services/{serviceId}/passport` собирает паспорт одного живого сервиса: шапку, алиасы, стек, базы, брокеры, группы логов, ссылки и имена env. В выборку входят и `source=manual`, и `source=auto`. Значения переменных в ответе нет: в `key_env` только `name`, `description` и `source`. Таблица `service_key_env` колонки значения не имеет. Отпечатки, ciphertext deploy-токена и чужие сервисы в этот ответ не попадают. Списки пустые, а не null. Порядок устойчивый: алиасы по имени, стек по `name`, базы по движку и имени, брокеры по виду и имени, группы логов, ссылки и env сначала `manual`, затем `auto`, потом по естественному ключу. `staleness_reason` и `last_documented_sha` равны null, пока анализатор их не записал. Порог устаревания этот запрос не считает.
+
+Нет сервиса, сервис удалён или его тенант удалён: 404 `SERVICE_NOT_FOUND`, текст `Сервис не найден`. Невалидный UUID даёт 400 `VALIDATION_ERROR` и `details.field=serviceId`. Паспорт другого сервиса, в том числе в другом тенанте, читается только по его собственному id и не содержит строк соседа.
+
+`PATCH /api/v1/ops/services/{serviceId}` отвечает 200 и тем же паспортом. Поля, которых нет в JSON, не меняются. Пустое тело `{}` ничего не меняет. Переданный `log_groups` заменяет все manual-группы сервиса и не трогает auto. Так же работают `links` и `key_env`. Пустой массив снимает manual-строки и оставляет auto. `aliases` заменяет набор целиком: алиас, равный имени этого сервиса, не пишется, повтор схлопывается. Конфликт с именем или алиасом другого живого сервиса этого тенанта даёт 409 `CONFLICT`, `details.field=aliases`, текст `Алиас уже занят`, прежний набор остаётся. Такой же алиас в другом тенанте допустим. Непустой `target_branch` сохраняется как есть и ставит `target_branch_source=explicit`. Ветка с пробелом или с `..` даёт 400 и `details.field=target_branch`. Имя env, которое уже занято строкой auto этого сервиса, даёт 400 `VALIDATION_ERROR` и `details.field=key_env`: auto не затирается. PATCH не ставит job и не пишет outbox.
+
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/api/v1/tenants/TENANT_ID/services \
   -H 'Content-Type: application/json' \
   -d '{"name":"checkout","repo_url":"https://github.com/example/checkout","aliases":["checkout-svc"],"log_groups":[{"system":"loki","selector":"app=checkout"}],"links":[],"key_env":[{"name":"CHECKOUT_URL","description":"адрес витрины"}]}'
 curl -sS 'http://127.0.0.1:8080/api/v1/tenants/TENANT_ID/services?limit=100'
+curl -sS http://127.0.0.1:8080/api/v1/services/SERVICE_ID/passport
+curl -sS -X PATCH http://127.0.0.1:8080/api/v1/ops/services/SERVICE_ID \
+  -H 'Content-Type: application/json' \
+  -d '{"log_groups":[{"system":"manual","selector":"app=new","description":"новая группа"}],"target_branch":"develop"}'
 curl -sS -X DELETE http://127.0.0.1:8080/api/v1/ops/services/SERVICE_ID
 ```
 

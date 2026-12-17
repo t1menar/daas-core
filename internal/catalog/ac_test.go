@@ -579,25 +579,56 @@ func itoa(n int) string {
 }
 
 type memStore struct {
-	tenants map[uuid.UUID]struct{}
-	rows    map[uuid.UUID]catalog.Record
-	dead    map[uuid.UUID]struct{}
-	names   map[string]uuid.UUID
-	aliases map[string]uuid.UUID
+	tenants    map[uuid.UUID]struct{}
+	tenantName map[uuid.UUID]string
+	rows       map[uuid.UUID]catalog.Record
+	dead       map[uuid.UUID]struct{}
+	names      map[string]uuid.UUID
+	aliases    map[string]uuid.UUID
+	extra      map[uuid.UUID]memExtra
+	hidden     string
+}
+
+type memExtra struct {
+	Stack     []catalog.StackItem
+	Databases []catalog.Database
+	Brokers   []catalog.Broker
+	Staleness string
+	Reason    *string
+	SHA       *string
 }
 
 func newMem() *memStore {
 	return &memStore{
-		tenants: map[uuid.UUID]struct{}{},
-		rows:    map[uuid.UUID]catalog.Record{},
-		dead:    map[uuid.UUID]struct{}{},
-		names:   map[string]uuid.UUID{},
-		aliases: map[string]uuid.UUID{},
+		tenants:    map[uuid.UUID]struct{}{},
+		tenantName: map[uuid.UUID]string{},
+		rows:       map[uuid.UUID]catalog.Record{},
+		dead:       map[uuid.UUID]struct{}{},
+		names:      map[string]uuid.UUID{},
+		aliases:    map[string]uuid.UUID{},
+		extra:      map[uuid.UUID]memExtra{},
 	}
 }
 
 func (m *memStore) addTenant(id uuid.UUID) {
 	m.tenants[id] = struct{}{}
+}
+
+func (m *memStore) nameTenant(id uuid.UUID, name string) {
+	m.tenantName[id] = name
+}
+
+func (m *memStore) plant(secret string) {
+	m.hidden = secret
+}
+
+func (m *memStore) seedAnalysis(id uuid.UUID, extra memExtra, logs []catalog.LogGroup, links []catalog.Link, envs []catalog.KeyEnv) {
+	rec := m.rows[id]
+	rec.LogGroups = append(rec.LogGroups, logs...)
+	rec.Links = append(rec.Links, links...)
+	rec.KeyEnv = append(rec.KeyEnv, envs...)
+	m.rows[id] = rec
+	m.extra[id] = extra
 }
 
 func (m *memStore) snapshot(id uuid.UUID) (catalog.Record, bool) {

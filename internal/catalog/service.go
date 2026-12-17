@@ -24,6 +24,8 @@ var (
 	ErrNameConflict = errors.New("имя занято")
 	// ErrAliasConflict значит, что алиас уже занят в этом тенанте.
 	ErrAliasConflict = errors.New("алиас занят")
+	// ErrEnvTaken значит, что имя env уже записано строкой auto.
+	ErrEnvTaken = errors.New("имя env занято auto")
 )
 
 var (
@@ -56,6 +58,8 @@ type Store interface {
 	Create(ctx context.Context, rec Record) error
 	List(ctx context.Context, tenantID uuid.UUID, limit int, cursor *uuid.UUID) (Page, error)
 	Delete(ctx context.Context, id uuid.UUID, traceID string) error
+	Passport(ctx context.Context, id uuid.UUID) (Passport, error)
+	Patch(ctx context.Context, id uuid.UUID, patch Patch) (Passport, error)
 }
 
 // UseCase это операции каталога, которые вызывает HTTP.
@@ -63,6 +67,8 @@ type UseCase interface {
 	CreateService(ctx context.Context, in CreateInput) (Accepted, error)
 	ListServices(ctx context.Context, tenantID uuid.UUID, limit int, cursor *uuid.UUID) (Page, error)
 	DeleteService(ctx context.Context, id uuid.UUID) error
+	Passport(ctx context.Context, id uuid.UUID) (Passport, error)
+	PatchService(ctx context.Context, id uuid.UUID, in PatchInput) (Passport, error)
 }
 
 // Catalog создаёт сервис, ставит init и отдаёт страницу списка.
@@ -118,6 +124,28 @@ func (s *Catalog) DeleteService(ctx context.Context, id uuid.UUID) error {
 		trace = uuid.NewString()
 	}
 	return mapErr(s.store.Delete(ctx, id, trace))
+}
+
+// Passport собирает сервис, стек, базы, брокеры и обе source ссылок, логов и env.
+func (s *Catalog) Passport(ctx context.Context, id uuid.UUID) (Passport, error) {
+	item, err := s.store.Passport(ctx, id)
+	if err != nil {
+		return Passport{}, mapErr(err)
+	}
+	return normalizePassport(item), nil
+}
+
+// PatchService меняет только переданные ручные поля и не ставит job.
+func (s *Catalog) PatchService(ctx context.Context, id uuid.UUID, in PatchInput) (Passport, error) {
+	patch, err := buildPatch(in)
+	if err != nil {
+		return Passport{}, err
+	}
+	item, err := s.store.Patch(ctx, id, patch)
+	if err != nil {
+		return Passport{}, mapErr(err)
+	}
+	return normalizePassport(item), nil
 }
 
 func buildRecord(in CreateInput) (Record, error) {
@@ -315,6 +343,8 @@ func mapErr(err error) error {
 		return httpx.NewError("CONFLICT", "Имя уже занято", nil)
 	case errors.Is(err, ErrAliasConflict):
 		return httpx.NewError("CONFLICT", "Алиас уже занят", map[string]any{"field": "aliases"})
+	case errors.Is(err, ErrEnvTaken):
+		return invalid("key_env")
 	default:
 		return httpx.NewError("INTERNAL", "", nil)
 	}

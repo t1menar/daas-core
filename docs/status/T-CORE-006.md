@@ -1,0 +1,11 @@
+# T-CORE-006
+- status: done
+- spec: spec-v1.1
+- pr: https://github.com/t1menar/daas-core/pull/9
+- sha: 7e64bfbbafb45f1e6df236535fd9ea11cb2b6e21
+- ac: AC-CORE-012, AC-CORE-040
+- сделано: GET /api/v1/services/{serviceId}/passport собирает шапку сервиса, алиасы, стек, базы, брокеры и обе source ссылок, групп логов и key_env. Значений env в ответе нет: в JSON только name, description и source, колонки значения в service_key_env нет, отпечаток, ciphertext и переменные процесса в тело не попадают. Нет сервиса, удалённый сервис и сервис удалённого тенанта дают 404 SERVICE_NOT_FOUND. Чужой сервис не смешивается с паспортом. PATCH /api/v1/ops/services/{serviceId} заменяет переданные manual-группы логов, ссылки и key_env, не трогает auto и не ставит job. Непустой target_branch пишет source=explicit. Поля вне JSON не меняются. Конфликт алиаса в том же тенанте даёт 409 CONFLICT и details.field=aliases, набор не меняется. Такой же алиас в другом тенанте допустим. spec.lock остаётся на spec-v1.1 (коммит d7f6d5f42efe3c87972eedfd7292d527f94e3192).
+- тесты:
+  - AC-CORE-012: TestACCore012PassportManualAndAuto, TestDBACCore012PassportManualAndAuto
+  - AC-CORE-040: TestACCore040PatchLogGroups, TestDBACCore040PatchLogGroups
+  - порядок паспорта: TestNormalizePassportOrder
