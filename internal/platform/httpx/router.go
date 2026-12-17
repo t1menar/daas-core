@@ -23,7 +23,7 @@ type healthBody struct {
 
 type traceKey struct{}
 
-// New собирает /healthz, /readyz и заголовок X-Trace-Id.
+// New собирает /healthz, /readyz, trace и конверт ошибок.
 func New(deps Deps) http.Handler {
 	deps.Postgres = orUnavailable(deps.Postgres)
 	deps.Rabbit = orUnavailable(deps.Rabbit)
@@ -33,7 +33,7 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		readyz(w, r, deps)
 	})
-	return withTrace(mux)
+	return Wrap(mux)
 }
 
 func healthz(w http.ResponseWriter, _ *http.Request) {
