@@ -1,8 +1,8 @@
 # T-CORE-018
 - status: done
 - spec: spec-v1.1
-- pr: https://github.com/t1menar/daas-core/pull/pending
-- sha: pending
+- pr: https://github.com/t1menar/daas-core/pull/12
+- sha: 0b949affe12a1dbc0473bb6cccc353b822692723
 - ac: AC-CORE-023, AC-CORE-025, AC-CORE-033, AC-CORE-034, AC-CORE-035, AC-CORE-037, AC-CORE-064, AC-CORE-065, AC-CORE-066, AC-CORE-067
 - сделано: воркер `internal/resolver` читает `q.resolve` с prefetch 4. Job сервиса X разрешает его исходящие интеграции и пересчитывает чужие заглушки по алиасу, отпечатку и ключу `topic:T`. Алиас сначала ищется в тенанте источника, чужие тенанты смотрят только если своего нет. Несколько чужих алиасов или отпечатков `http`/`grpc` дают stub `ambiguous` и кандидатов по `service_id`, без случайного выбора. `high` у такой заглушки опускается до `medium`. Брокерное ребро идёт от producer к каждому consumer того же топика и протокола: это fan-out, не ambiguous. Порядок появления producer и consumer на итог не влияет, повтор job не дублирует ребро. Замена stub пишет SSE `resolver.stub.replaced`. Ручная связка `POST /api/v1/ops/stubs/{nodeId}/link` переносит только интеграции этой заглушки и не меняет confidence. `stale` узла resolve не сбрасывает. `DAAS_CLOCK_NOW` по ADR-0053 уже читает config в профиле test, резолвер часы не использует. spec.lock остаётся на spec-v1.1 (коммит d7f6d5f42efe3c87972eedfd7292d527f94e3192).
 - тесты:
