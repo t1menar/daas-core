@@ -14,6 +14,8 @@ const (
 	BranchExplicit = "explicit"
 	// OriginManual это строка паспорта, которую ввёл человек.
 	OriginManual = "manual"
+	// OriginAuto это строка паспорта, которую записал анализатор.
+	OriginAuto = "auto"
 )
 
 // Service это карточка в списке. Секретов и значений env здесь нет.
@@ -119,4 +121,70 @@ type Accepted struct {
 	TargetBranch       string
 	TargetBranchSource string
 	Status             string
+}
+
+// StackItem это технология сервиса. Версия может быть пустой.
+type StackItem struct {
+	Name    string
+	Version string
+}
+
+// Database это база паспорта. Строки подключения здесь нет.
+type Database struct {
+	Engine      string
+	Name        string
+	Description string
+}
+
+// Broker это очередь или топик паспорта.
+type Broker struct {
+	Kind        string
+	Name        string
+	Description string
+}
+
+// Passport это собранный паспорт. У key_env нет значения переменной.
+type Passport struct {
+	ServiceID          uuid.UUID
+	Name               string
+	Aliases            []string
+	TenantID           uuid.UUID
+	TenantName         string
+	Team               string
+	Description        string
+	Stack              []StackItem
+	RepoURL            string
+	RepoPath           string
+	TargetBranch       string
+	TargetBranchSource string
+	Databases          []Database
+	Brokers            []Broker
+	LogGroups          []LogGroup
+	KeyEnv             []KeyEnv
+	Links              []Link
+	Staleness          string
+	StalenessReason    *string
+	LastDocumentedSHA  *string
+}
+
+// PatchInput это правка из JSON. Nil значит, что поля в теле не было.
+type PatchInput struct {
+	Team         *string
+	Description  *string
+	Aliases      *[]string
+	TargetBranch *string
+	LogGroups    *[]LogGroup
+	Links        *[]Link
+	KeyEnv       *[]KeyEnv
+}
+
+// Patch это проверенная правка. Пустой срез заменяет набор, nil его не трогает.
+type Patch struct {
+	Team         *string
+	Description  *string
+	Aliases      *[]string
+	TargetBranch *string
+	LogGroups    *[]LogGroup
+	Links        *[]Link
+	KeyEnv       *[]KeyEnv
 }

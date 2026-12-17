@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -71,11 +73,83 @@ type pageDTO struct {
 	Next  *string      `json:"next_cursor"`
 }
 
-// Mount регистрирует список сервисов, создание и удаление.
+type patchBody struct {
+	Team         *string     `json:"team"`
+	Description  *string     `json:"description"`
+	Aliases      *[]string   `json:"aliases"`
+	TargetBranch *string     `json:"target_branch"`
+	LogGroups    *[]logBody  `json:"log_groups"`
+	Links        *[]linkBody `json:"links"`
+	KeyEnv       *[]envBody  `json:"key_env"`
+}
+
+type stackDTO struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+type databaseDTO struct {
+	Engine      string `json:"engine"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type brokerDTO struct {
+	Kind        string `json:"kind"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type logOut struct {
+	System      string `json:"system"`
+	Selector    string `json:"selector"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
+}
+
+type envOut struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
+}
+
+type linkOut struct {
+	Title  string `json:"title"`
+	URL    string `json:"url"`
+	Kind   string `json:"kind"`
+	Source string `json:"source"`
+}
+
+type passportDTO struct {
+	ServiceID          string        `json:"service_id"`
+	Name               string        `json:"name"`
+	Aliases            []string      `json:"aliases"`
+	TenantID           string        `json:"tenant_id"`
+	TenantName         string        `json:"tenant_name"`
+	Team               string        `json:"team"`
+	Description        string        `json:"description"`
+	Stack              []stackDTO    `json:"stack"`
+	RepoURL            string        `json:"repo_url"`
+	TargetBranch       string        `json:"target_branch"`
+	TargetBranchSource string        `json:"target_branch_source"`
+	RepoPath           string        `json:"repo_path"`
+	Databases          []databaseDTO `json:"databases"`
+	Brokers            []brokerDTO   `json:"brokers"`
+	LogGroups          []logOut      `json:"log_groups"`
+	KeyEnv             []envOut      `json:"key_env"`
+	Links              []linkOut     `json:"links"`
+	Staleness          string        `json:"staleness"`
+	StalenessReason    *string       `json:"staleness_reason"`
+	LastDocumentedSHA  *string       `json:"last_documented_sha"`
+}
+
+// Mount регистрирует список сервисов, создание, паспорт, правку и удаление.
 func Mount(mux *http.ServeMux, svc UseCase) {
 	h := &handler{svc: svc}
 	mux.HandleFunc("GET /api/v1/tenants/{tenantId}/services", h.list)
 	mux.HandleFunc("POST /api/v1/tenants/{tenantId}/services", h.create)
+	mux.HandleFunc("GET /api/v1/services/{serviceId}/passport", h.passport)
+	mux.HandleFunc("PATCH /api/v1/ops/services/{serviceId}", h.patch)
 	mux.HandleFunc("DELETE /api/v1/ops/services/{serviceId}", h.remove)
 }
 
@@ -127,6 +201,36 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		TargetBranchSource: accepted.TargetBranchSource,
 		Status:             accepted.Status,
 	})
+}
+
+func (h *handler) passport(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r, "serviceId")
+	if !ok {
+		return
+	}
+	item, err := h.svc.Passport(r.Context(), id)
+	if err != nil {
+		httpx.WriteDomain(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toPassportDTO(item))
+}
+
+func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r, "serviceId")
+	if !ok {
+		return
+	}
+	body, ok := decodePatch(w, r)
+	if !ok {
+		return
+	}
+	item, err := h.svc.PatchService(r.Context(), id, toPatchInput(body))
+	if err != nil {
+		httpx.WriteDomain(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toPassportDTO(item))
 }
 
 func (h *handler) remove(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +294,130 @@ func toInput(tenantID uuid.UUID, body createBody, traceID string) CreateInput {
 		KeyEnv:       envs,
 		TraceID:      traceID,
 	}
+}
+
+func decodePatch(w http.ResponseWriter, r *http.Request) (patchBody, bool) {
+	var body patchBody
+	if r.Body == nil {
+		return body, true
+	}
+	err := json.NewDecoder(r.Body).Decode(&body)
+	if err != nil && !errors.Is(err, io.EOF) {
+		httpx.WriteError(w, http.StatusBadRequest, "VALIDATION_ERROR", "Некорректный запрос", nil)
+		return patchBody{}, false
+	}
+	return body, true
+}
+
+func toPatchInput(body patchBody) PatchInput {
+	in := PatchInput{
+		Team:         body.Team,
+		Description:  body.Description,
+		Aliases:      body.Aliases,
+		TargetBranch: body.TargetBranch,
+	}
+	if body.LogGroups != nil {
+		groups := make([]LogGroup, 0, len(*body.LogGroups))
+		for _, item := range *body.LogGroups {
+			groups = append(groups, LogGroup{System: item.System, Selector: item.Selector, Description: item.Description})
+		}
+		in.LogGroups = &groups
+	}
+	if body.Links != nil {
+		links := make([]Link, 0, len(*body.Links))
+		for _, item := range *body.Links {
+			links = append(links, Link{Title: item.Title, URL: item.URL, Kind: item.Kind})
+		}
+		in.Links = &links
+	}
+	if body.KeyEnv != nil {
+		envs := make([]KeyEnv, 0, len(*body.KeyEnv))
+		for _, item := range *body.KeyEnv {
+			envs = append(envs, KeyEnv{Name: item.Name, Description: item.Description})
+		}
+		in.KeyEnv = &envs
+	}
+	return in
+}
+
+func toPassportDTO(item Passport) passportDTO {
+	return passportDTO{
+		ServiceID:          item.ServiceID.String(),
+		Name:               item.Name,
+		Aliases:            nonNil(item.Aliases),
+		TenantID:           item.TenantID.String(),
+		TenantName:         item.TenantName,
+		Team:               item.Team,
+		Description:        item.Description,
+		Stack:              stackOut(item.Stack),
+		RepoURL:            item.RepoURL,
+		TargetBranch:       item.TargetBranch,
+		TargetBranchSource: item.TargetBranchSource,
+		RepoPath:           item.RepoPath,
+		Databases:          databaseOut(item.Databases),
+		Brokers:            brokerOut(item.Brokers),
+		LogGroups:          logOutOf(item.LogGroups),
+		KeyEnv:             envOutOf(item.KeyEnv),
+		Links:              linkOutOf(item.Links),
+		Staleness:          item.Staleness,
+		StalenessReason:    item.StalenessReason,
+		LastDocumentedSHA:  item.LastDocumentedSHA,
+	}
+}
+
+func nonNil(items []string) []string {
+	if items == nil {
+		return []string{}
+	}
+	return items
+}
+
+func stackOut(items []StackItem) []stackDTO {
+	out := make([]stackDTO, 0, len(items))
+	for _, item := range items {
+		out = append(out, stackDTO{Name: item.Name, Version: item.Version})
+	}
+	return out
+}
+
+func databaseOut(items []Database) []databaseDTO {
+	out := make([]databaseDTO, 0, len(items))
+	for _, item := range items {
+		out = append(out, databaseDTO{Engine: item.Engine, Name: item.Name, Description: item.Description})
+	}
+	return out
+}
+
+func brokerOut(items []Broker) []brokerDTO {
+	out := make([]brokerDTO, 0, len(items))
+	for _, item := range items {
+		out = append(out, brokerDTO{Kind: item.Kind, Name: item.Name, Description: item.Description})
+	}
+	return out
+}
+
+func logOutOf(items []LogGroup) []logOut {
+	out := make([]logOut, 0, len(items))
+	for _, item := range items {
+		out = append(out, logOut{System: item.System, Selector: item.Selector, Description: item.Description, Source: item.Source})
+	}
+	return out
+}
+
+func envOutOf(items []KeyEnv) []envOut {
+	out := make([]envOut, 0, len(items))
+	for _, item := range items {
+		out = append(out, envOut{Name: item.Name, Description: item.Description, Source: item.Source})
+	}
+	return out
+}
+
+func linkOutOf(items []Link) []linkOut {
+	out := make([]linkOut, 0, len(items))
+	for _, item := range items {
+		out = append(out, linkOut{Title: item.Title, URL: item.URL, Kind: item.Kind, Source: item.Source})
+	}
+	return out
 }
 
 func toServiceDTO(item Service) serviceDTO {
