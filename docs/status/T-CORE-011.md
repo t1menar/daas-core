@@ -1,7 +1,7 @@
 # T-CORE-011
 - status: done
 - spec: spec-v1.1
-- pr:
+- pr: https://github.com/t1menar/daas-core/pull/8
 - sha: 71026aea19aa32bd780201559880b086dc93983d
 - ac: AC-CORE-027, AC-CORE-047
 - сделано: единственный диспетчер outbox читает брокерные строки state=pending пачками до 50 через SELECT FOR UPDATE SKIP LOCKED, публикует их в обмен и routing key строки и ставит published. Цикл идёт раз в секунду и сразу после NOTIFY outbox. Незакоммиченная вставка анализатора не публикуется, после коммита в RabbitMQ уходит одно сообщение. Ошибка публикации увеличивает attempts и оставляет pending, пятая неудача ставит outbox failed и переводит queued job в failed с кодом OUTBOX_PUBLISH_FAILED. Отмена контекста останавливает цикл без ложной отметки published. Приёмник q.dlq пишет одну строку dlq_message и consumer_inbox потребителя dlq-ingest. Ключ - hex SHA-256 канонического JSON. Повтор того же payload вторую строку dlq_message не создаёт. spec.lock остаётся на spec-v1.1 (коммит d7f6d5f42efe3c87972eedfd7292d527f94e3192).
