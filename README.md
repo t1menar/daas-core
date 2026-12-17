@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог и отвечает на `GET /healthz` и `GET /readyz`. Файлы миграций лежат в `migrations`. Применение миграций, диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
 
 ## Слои
 
@@ -25,7 +25,7 @@ Handler не импортирует `pgx`. Repo не импортирует `net
 
 ## Пакеты
 
-Дерево из спеки `docs/specs/daas-core/packages.md` тега `spec-v1.0`:
+Дерево из спеки `docs/specs/daas-core/packages.md` тега `spec-v1.1`:
 
 ```text
 daas-core/
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant, разбор ключа шифрования. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. Их сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant, разбор ключа шифрования. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. Их сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -111,6 +111,16 @@ daas-core/
 
 Плейсхолдеры для локального запуска: `.env.example`.
 
+## Миграции
+
+Отдельного CLI нет. После чтения конфигурации и до прослушивания HTTP процесс применяет pending-миграции библиотекой golang-migrate v4. SQL вкомпилирован в бинарь из каталога `migrations`. Подключение берётся из `DAAS_MIGRATOR_DATABASE_URL`, это роль `daas_migrator`. Если в DSN нет `connect_timeout`, мигратор ставит 5 секунд.
+
+Роли `daas_migrator`, `daas_core` и `daas_analyzer` должны уже существовать: их создаёт compose, не файл миграции. Паролей в SQL нет.
+
+`migrations/000001_init.up.sql` побайтно совпадает с `docs/data/postgres-ddl.sql` закреплённой спеки после удаления строк `BEGIN;` и `COMMIT;`. Транзакцию на этот файл добавляет golang-migrate. `migrations/000001_init.down.sql` нужен инструменту, чтобы снять схему. На стенде с данными его не запускают.
+
+Успех пишет одну JSON-строку с `msg` `migrate` и полем `version`. Повторный старт на уже применённой схеме версию не меняет. Ошибка миграции пишет `msg` `migrate` без пароля и без DSN, процесс завершается с кодом 1, HTTP не стартует.
+
 ## Локальный запуск
 
 Нужны четыре обязательные переменные. Пример с плейсхолдерами:
@@ -122,6 +132,8 @@ export DAAS_RABBITMQ_URL=amqp://daas:change-me@127.0.0.1:5672/
 export DAAS_TOKEN_ENCRYPTION_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 go run ./cmd/core
 ```
+
+Перед `GET /healthz` процесс применяет миграции. База и три роли должны быть доступны по DSN выше.
 
 `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=` это 32 нулевых байта в base64, пример длины, не настоящий ключ. Свой ключ: `openssl rand -base64 32`.
 
@@ -150,9 +162,10 @@ curl -sS http://127.0.0.1:8080/readyz
 golangci-lint run --timeout 5m
 ```
 
-Unit-тесты и порог 80% statements:
+Unit-тесты и порог 80% statements. `TestMigrate` применяет схему на чистом PostgreSQL 16, для него нужен суперпользователь в `DAAS_TEST_DATABASE_URL`:
 
 ```bash
+export DAAS_TEST_DATABASE_URL=postgres://daas:change-me@127.0.0.1:5432/daas?sslmode=disable
 bash scripts/check-unit.sh
 ```
 
@@ -186,4 +199,4 @@ docker run --rm -p 8080:8080 \
 
 ## Спека
 
-`spec.lock` закрепляет репозиторий и тег `spec-v1.0`. Этот тег указывает на коммит `95d3278ab1b2dfa1509241699e6b233b986696ac`.
+`spec.lock` закрепляет репозиторий и тег `spec-v1.1`. Этот тег указывает на коммит `d7f6d5f42efe3c87972eedfd7292d527f94e3192`.

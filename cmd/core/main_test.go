@@ -105,6 +105,21 @@ func TestReadyzReportsPostgres(t *testing.T) {
 	}
 }
 
+func TestRunStopsWhenMigrateFails(t *testing.T) {
+	env := replace(validEnv(), "DAAS_MIGRATOR_DATABASE_URL", "postgres://daas_migrator:pwmigrator@127.0.0.1:1/daas?sslmode=disable")
+	var buf bytes.Buffer
+	code := run(env, &buf)
+	if code != 1 {
+		t.Fatalf("код %d лог %s", code, buf.String())
+	}
+	if strings.Contains(buf.String(), "pwmigrator") {
+		t.Fatalf("пароль в логе: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), `"msg":"migrate"`) {
+		t.Fatalf("нет лога migrate: %s", buf.String())
+	}
+}
+
 func TestServeHealthz(t *testing.T) {
 	var buf bytes.Buffer
 	_, handler, code := prepare(validEnv(), &buf)

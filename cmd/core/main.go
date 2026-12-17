@@ -27,6 +27,12 @@ func run(environ []string, stdout io.Writer) int {
 	if code != 0 {
 		return code
 	}
+	version, err := postgres.Migrate(context.Background(), cfg.MigratorDatabaseURL())
+	if err != nil {
+		slog.Error("migrate", "err", err.Error())
+		return 1
+	}
+	slog.Info("migrate", "version", version)
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           handler,
