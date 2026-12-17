@@ -7,15 +7,19 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/t1menar/daas-core/internal/catalog"
 	"github.com/t1menar/daas-core/internal/identity"
+	"github.com/t1menar/daas-core/internal/ops"
 	"github.com/t1menar/daas-core/internal/platform/config"
 	"github.com/t1menar/daas-core/internal/platform/crypto"
 	"github.com/t1menar/daas-core/internal/platform/httpx"
 	"github.com/t1menar/daas-core/internal/platform/log"
+	"github.com/t1menar/daas-core/internal/platform/outbox"
 	"github.com/t1menar/daas-core/internal/platform/postgres"
 	"github.com/t1menar/daas-core/internal/platform/qdrant"
 	"github.com/t1menar/daas-core/internal/platform/rabbit"
@@ -30,22 +34,82 @@ func run(environ []string, stdout io.Writer) int {
 	if code != 0 {
 		return code
 	}
-	version, err := postgres.Migrate(context.Background(), cfg.MigratorDatabaseURL())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	version, err := postgres.Migrate(ctx, cfg.MigratorDatabaseURL())
 	if err != nil {
 		slog.Error("migrate", "err", err.Error())
 		return 1
 	}
 	slog.Info("migrate", "version", version)
+	if err := serve(ctx, cfg, handler); err != nil {
+		slog.Error("http", "err", err.Error())
+		return 1
+	}
+	return 0
+}
+
+func serve(ctx context.Context, cfg config.Config, handler http.Handler) error {
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	broker := rabbit.NewClient(cfg.RabbitMQURL(), time.Duration(cfg.RabbitHeartbeatSec)*time.Second)
+	defer func() { _ = broker.Close() }()
+	go runOutbox(workerCtx, cfg, broker)
+	go runDLQ(workerCtx, cfg, broker)
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		slog.Error("http", "err", err.Error())
-		return 1
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.ListenAndServe()
+	}()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = server.Shutdown(shutdownCtx)
+		err := <-errCh
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
-	return 0
+}
+
+func runOutbox(ctx context.Context, cfg config.Config, broker *rabbit.Client) {
+	dispatcher := outbox.New(cfg.DatabaseURL(), brokerPublisher{client: broker}, slog.Default())
+	err := dispatcher.Run(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("outbox", "err", err.Error())
+	}
+}
+
+func runDLQ(ctx context.Context, cfg config.Config, broker *rabbit.Client) {
+	worker := ops.NewWorker(ops.NewService(ops.NewRepo(cfg.DatabaseURL())), ops.NewRabbitConsumer(broker), slog.Default())
+	err := worker.Run(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("dlq", "err", err.Error())
+	}
+}
+
+type brokerPublisher struct {
+	client *rabbit.Client
+}
+
+func (p brokerPublisher) Publish(ctx context.Context, msg outbox.Message) error {
+	return p.client.Publish(ctx, rabbit.Message{
+		Exchange:   msg.Exchange,
+		RoutingKey: msg.RoutingKey,
+		Body:       msg.Body,
+		Expiration: msg.Expiration,
+	})
 }
 
 func prepare(environ []string, stdout io.Writer) (config.Config, http.Handler, int) {

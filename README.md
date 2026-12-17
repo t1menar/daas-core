@@ -2,7 +2,7 @@
 
 Единственный публичный HTTP API DaaS и единственный публикатор outbox. Код на Go 1.23 (в `go.mod` зафиксирован 1.23.12).
 
-Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100 и удаляет сервис. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Диспетчер outbox, reaper и приёмник `q.dlq` подключаются следующими задачами.
+Сейчас процесс читает конфигурацию из переменных окружения, пишет структурный JSON-лог, при старте применяет миграции PostgreSQL и отвечает на `GET /healthz` и `GET /readyz`. API тенантов создаёт, показывает список, читает, правит имя и deploy-токен и удаляет тенанта вместе с сервисами. API сервисов создаёт сервис с job `init`, показывает список страницами по 100 и удаляет сервис. `GET /internal/tenants/{tenantId}/git-credential` расшифровывает токен для analyzer. Процесс поднимает единственный диспетчер outbox и приёмник `q.dlq`. Reaper подключается следующей задачей.
 
 ## Слои
 
@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка и удаляет сервис. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant и шифрование deploy-токена (`internal/platform/crypto`). HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. `internal/identity` ведёт тенанта: список, создание, чтение, правка, удаление и git-credential. `internal/catalog` создаёт сервис, ставит job `init` и строки outbox, отдаёт страницу списка и удаляет сервис. `internal/platform/outbox` - единственный публикатор брокера. `internal/ops` принимает `q.dlq`. Остальные сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -258,6 +258,24 @@ curl -sS -D - -X POST http://127.0.0.1:8080/api/v1/tenants \
 
 Если обязательной переменной нет или ключ не декодируется в 32 байта, процесс пишет одну строку с `msg` `CONFIG_INVALID` и завершается с кодом 1.
 
+## Диспетчер outbox
+
+Единственный публикатор доменных событий - `internal/platform/outbox`. Анализатор и остальные процессы в RabbitMQ эти события не отправляют. Строку пишет тот процесс, который меняет данные, в той же транзакции. После коммита триггер `outbox_notify` шлёт `NOTIFY outbox`. Диспетчер слушает этот канал и дополнительно проходит цикл раз в секунду.
+
+За цикл он берёт не больше 50 брокерных строк `state=pending` с `routing_key` и `available_at <= now()`, блокирует их `SELECT ... FOR UPDATE SKIP LOCKED` и публикует payload в обмен и routing key строки. Для `daas.retry` в AMQP-свойство `expiration` кладётся `expiration_ms` (`10000`, `30000`, `120000` или `600000`). Успех ставит `state=published` и `published_at`. SSE-строки уже лежат как `published` и в брокер не идут. Незакоммиченная вставка не видна, откат транзакции ничего не публикует.
+
+Если брокер не принял сообщение, счётчик `attempts` растёт, строка остаётся `pending` и будет взята следующим циклом. На пятой неудаче строка становится `failed`. Если `aggregate_type=job` и job ещё `queued`, job переходит в `failed` с кодом `OUTBOX_PUBLISH_FAILED`. Job в `running` диспетчер не трогает. Отмена контекста обрывает цикл: незавершённая пачка не помечается опубликованной.
+
+Клиент `internal/platform/rabbit` перед публикацией объявляет обмены `daas.jobs`, `daas.retry`, `daas.dlx` и очереди из AsyncAPI `daas-rabbitmq.yaml`. Отдельной переменной окружения для размера пачки и периода нет: 50 и 1 секунда заданы ADR-0010. Ошибка брокера в лог пишется без URL и без пароля.
+
+## Приёмник q.dlq
+
+`internal/ops` читает очередь `q.dlq` (prefetch 1) и в одной транзакции пишет `dlq_message` со статусом `open` и строку `consumer_inbox`. Потребитель - `dlq-ingest`. Ключ `message_id` - hex SHA-256 канонического JSON payload: UTF-8, ключи объектов отсортированы на всех уровнях, порядок массивов сохранён, разделители `,` и `:` без пробелов.
+
+Повтор того же payload не создаёт вторую строку `dlq_message`: в inbox остаётся тот же sha256. `queue_name` равен `q.dlq`, `routing_key` берётся из `origin_routing_key` конверта `DlqEnvelope`. `job_id` заполняется, только если такой job есть. Битый payload не возвращается в очередь. Сбой записи возвращает сообщение брокеру. Обрыв чтения повторяется через секунду, пока контекст не отменён. Тело payload и текст `error_message` в лог не пишутся.
+
+Ручки retry и discard этой очереди подключаются следующей задачей. Reaper тоже ещё не запущен.
+
 ## Локальные проверки
 
 Нужны Go 1.23.12, golangci-lint v1.64.8, python3, git и diff.
@@ -268,10 +286,11 @@ curl -sS -D - -X POST http://127.0.0.1:8080/api/v1/tenants \
 golangci-lint run --timeout 5m
 ```
 
-Unit-тесты и порог 80% statements. `TestMigrate` применяет схему на чистом PostgreSQL 16, для него нужен суперпользователь в `DAAS_TEST_DATABASE_URL`:
+Unit-тесты и порог 80% statements. `TestMigrate` применяет схему на чистом PostgreSQL 16, для него нужен суперпользователь в `DAAS_TEST_DATABASE_URL`. Диспетчер и приёмник `q.dlq` дополнительно ждут RabbitMQ в `DAAS_TEST_RABBITMQ_URL`:
 
 ```bash
 export DAAS_TEST_DATABASE_URL=postgres://daas:change-me@127.0.0.1:5432/daas?sslmode=disable
+export DAAS_TEST_RABBITMQ_URL=amqp://daas:change-me@127.0.0.1:5672/
 bash scripts/check-unit.sh
 ```
 

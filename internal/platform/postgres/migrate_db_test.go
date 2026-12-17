@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const testRolePassword = "change-me"
@@ -176,9 +178,36 @@ func ensureRole(ctx context.Context, t *testing.T, admin *pgx.Conn, name string,
 	default:
 		query = "CREATE ROLE " + ident
 	}
-	if _, err := admin.Exec(ctx, query); err != nil {
+	if err := execRole(ctx, admin, query, login, ident); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func execRole(ctx context.Context, admin *pgx.Conn, query string, login bool, ident string) error {
+	alter := fmt.Sprintf("ALTER ROLE %s LOGIN PASSWORD '%s'", ident, testRolePassword)
+	var err error
+	for attempt := 0; attempt < 8; attempt++ {
+		_, err = admin.Exec(ctx, query)
+		if err == nil {
+			return nil
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42710" {
+			if !login {
+				return nil
+			}
+			_, err = admin.Exec(ctx, alter)
+			if err == nil {
+				return nil
+			}
+		}
+		if errors.As(err, &pgErr) && (pgErr.Code == "XX000" || pgErr.Code == "40001" || pgErr.Code == "40P01") {
+			time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+			continue
+		}
+		return err
+	}
+	return err
 }
 
 func migratorDSN(t *testing.T, adminDSN, dbName string) string {
