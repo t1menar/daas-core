@@ -56,7 +56,7 @@ daas-core/
   README.md
 ```
 
-`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant, разбор ключа шифрования. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. Их сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
+`internal/platform` содержит конфиг, лог, HTTP, клиенты Postgres, RabbitMQ и Qdrant, разбор ключа шифрования. HTTP-слой ставит `X-Trace-Id`, конверт ошибок и проверку тела и query по схемам OpenAPI. `internal/platform/postgres` проверяет доступность (`SELECT 1`) и применяет миграции. Пакеты сценариев (`identity`, `catalog`, `docs`, `graph`, `resolver`, `search`, `ci`, `ops`, `sse`) задают слои handler, service и repo. Их сценарии подключаются следующими задачами. Порог покрытия 80% statements считается по пакетам `internal`, кроме `internal/platform`.
 
 `migrations/000001_init.down.sql` удаляет таблицы в порядке, обратном внешним ключам, затем функции и типы enum. Его вызывает инструмент миграций. На стенде с данными его не запускают.
 
@@ -146,7 +146,39 @@ curl -sS http://127.0.0.1:8080/readyz
 
 `GET /healthz` не ходит в Postgres, RabbitMQ и Qdrant. Ответ `{"status":"ok"}`. На каждом ответе есть заголовок `X-Trace-Id` (UUID).
 
-`GET /readyz` выполняет `SELECT 1`, открывает AMQP и запрашивает `GET {DAAS_QDRANT_URL}/collections`. Если зависимость недоступна, ответ 503 и код `NOT_READY`. Текст ошибки на русском, без DSN и без ключей. Поле `details` пустой объект.
+`GET /readyz` выполняет `SELECT 1`, открывает AMQP и запрашивает `GET {DAAS_QDRANT_URL}/collections`. Если зависимость недоступна, ответ 503 и код `NOT_READY`. Текст ошибки на русском, без DSN и без ключей. Поле `details` пустой объект. Недоступный Postgres даёт сообщение `Postgres недоступен`.
+
+## Ошибки HTTP
+
+Любой ответ со статусом 400 и выше - JSON-конверт. `X-Trace-Id` есть и на ошибке.
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Поле name обязательно",
+    "details": {"field": "name"}
+  }
+}
+```
+
+`details` всегда объект. Стек, пароль, DSN и текст драйвера в ответ не попадают. Код `INTERNAL` для клиента всегда текст `Внутренняя ошибка` и пустой `details`. В лог при этом пишется `trace_id`, без значения паники и без секрета.
+
+Коды и статусы взяты из спеки `errors.md`: `VALIDATION_ERROR` 400, `TENANT_NOT_FOUND` 404, `SERVICE_NOT_FOUND` 404, `SECTION_NOT_FOUND` 404, `JOB_NOT_FOUND` 404, `STUB_NOT_FOUND` 404, `DLQ_NOT_FOUND` 404, `CONFLICT` 409, `EVENT_ID_EXPIRED` 409, `SERVICE_NOT_READY` 409, `BRANCH_MISMATCH` 409, `JOB_NOT_RETRYABLE` 409, `JOB_NOT_CANCELLABLE` 409, `DIFF_TOO_LARGE` 413, `NOT_READY` 503, `TOKEN_DECRYPT_FAILED` 500, `INTERNAL` 500.
+
+Если обработчик или маршрутизатор записал статус без конверта, тело всё равно заменяется конвертом. Неизвестный путь даёт 404, код `SERVICE_NOT_FOUND` и текст `Ресурс не найден`: отдельного кода маршрута в контракте нет. Доменный конверт, который обработчик записал сам (`TENANT_NOT_FOUND` и остальные), не подменяется. Метод, которого нет у зарегистрированного пути, даёт 405 и код `VALIDATION_ERROR` с текстом `Метод не поддерживается`. Статус 422 тоже становится `VALIDATION_ERROR`. Паника и прочий статус 500 становятся `INTERNAL`.
+
+Тело и query маршрутов из OpenAPI проверяются до обработчика. Ошибка одного поля кладёт `details.field`. Несколько полей сразу дают `VALIDATION_ERROR` без `details.field`.
+
+Имя тенанта не передано:
+
+```bash
+curl -sS -D - -X POST http://127.0.0.1:8080/api/v1/tenants \
+  -H 'Content-Type: application/json' \
+  -d '{}'
+```
+
+Ответ 400, код `VALIDATION_ERROR`, `details.field` равен `name`. Создание тенанта подключается следующей задачей: корректное тело сейчас заканчивается конвертом 404, записи в базу нет.
 
 Лог пишется в stdout одним JSON-объектом на строку. Обязательные поля: `ts` (RFC3339Nano, UTC), `level`, `service` (`core`), `msg`. Уровень задаёт `DAAS_LOG_LEVEL`.
 
